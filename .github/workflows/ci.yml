@@ -6,89 +6,103 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   test:
+    name: test (${{ matrix.python-version }}, ${{ matrix.resolution }} versions)
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.12", "3.13", "3.14"]
+        resolution: [highest]
+        include:
+          # The oldest dependencies that pyproject.toml allows
+          - python-version: "3.12"
+            resolution: lowest-direct
 
     steps:
-    - uses: actions/checkout@v4
-    
+    - uses: actions/checkout@v7
+
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
-    
+
     - name: Install uv
       run: pip install uv
-    
+
     - name: Install dependencies
-      run: uv pip install --system -e ".[dev]"
-    
+      run: uv pip install --system --resolution ${{ matrix.resolution }} -e ".[dev]"
+
     - name: Run tests
-      run: pytest tests/ -v --cov=mitmproxy_mcp --cov-report=xml
-    
+      run: pytest --cov=mitmproxy_mcp --cov-report=xml
+
     - name: Upload coverage
-      uses: codecov/codecov-action@v3
-      if: matrix.python-version == '3.10'
+      uses: codecov/codecov-action@v7
+      if: matrix.python-version == '3.13'
+      with:
+        token: ${{ secrets.CODECOV_TOKEN }}
 
   lint:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    
+    - uses: actions/checkout@v7
+
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
-        python-version: "3.10"
-    
+        python-version: "3.12"
+
     - name: Install uv
       run: pip install uv
-    
+
     - name: Install dependencies
       run: uv pip install --system -e ".[dev]"
-    
+
     - name: Run ruff
       run: ruff check .
 
   typecheck:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    
+    - uses: actions/checkout@v7
+
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
-        python-version: "3.10"
-    
+        python-version: "3.12"
+
     - name: Install uv
       run: pip install uv
-    
+
     - name: Install dependencies
       run: uv pip install --system -e ".[dev]"
-    
+
     - name: Run mypy
       run: mypy
 
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    
+    - uses: actions/checkout@v7
+
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
-        python-version: "3.10"
-    
-    - name: Install build tools
-      run: pip install build
-    
+        python-version: "3.12"
+
+    - name: Install uv
+      run: pip install uv
+
     - name: Build package
-      run: python -m build
-    
-    - name: Check dist
+      run: uv build
+
+    - name: Install it like a user and load it in mitmproxy
       run: |
-        ls -lh dist/
-        file dist/*
+        uv tool install --with-executables-from mitmproxy dist/*.whl
+        export PATH="$(uv tool dir --bin):$PATH"
+        mitmdump -s "$(mitmproxy-mcp addon-path)" &
+        timeout 60 sh -c 'until mitmproxy-mcp status; do sleep 1; done'

@@ -1,99 +1,218 @@
+"""The mitmproxy-mcp command."""
+
+import asyncio
 import os
+import subprocess
+import sys
+import sysconfig
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 
 from mitmproxy_mcp import __main__ as cli
+from mitmproxy_mcp import __version__
+
+from .support import Proxy
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
 
 
-def _fake_targets(root: Path) -> dict[str, Path]:
-    scripts_dir = root / "scripts"
-    scripts_dir.mkdir()
-
-    targets: dict[str, Path] = {}
-    for command in cli.COMMANDS:
-        target = scripts_dir / command
-        target.write_text("binary", encoding="utf-8")
-        targets[command] = target
-    return targets
-
-
-def test_install_shims_posix_creates_executable_shims(tmp_path: Path):
-    targets = _fake_targets(tmp_path)
-    bin_dir = tmp_path / "bin"
-
-    with patch.object(cli, "_resolve_command_targets", return_value=targets):
-        created = cli.install_shims(bin_dir=bin_dir, force=False, is_windows=False)
-
-    assert len(created) == 3
-    for command, target in targets.items():
-        shim = bin_dir / command
-        assert shim in created
-        content = shim.read_text(encoding="utf-8")
-        assert content == f'#!/usr/bin/env sh\nexec "{target}" "$@"\n'
-        assert os.access(shim, os.X_OK)
-
-
-def test_install_shims_windows_creates_cmd_files(tmp_path: Path):
-    targets = _fake_targets(tmp_path)
-    bin_dir = tmp_path / "bin"
-
-    with patch.object(cli, "_resolve_command_targets", return_value=targets):
-        created = cli.install_shims(bin_dir=bin_dir, force=False, is_windows=True)
-
-    assert len(created) == 3
-    for command, target in targets.items():
-        shim = bin_dir / f"{command}.cmd"
-        assert shim in created
-        content = shim.read_text(encoding="utf-8")
-        assert content == f'@echo off\n"{target}" %*\n'
-
-
-def test_install_shims_requires_force_to_overwrite(tmp_path: Path):
-    targets = _fake_targets(tmp_path)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "mitmproxy").write_text("old", encoding="utf-8")
-
-    with patch.object(cli, "_resolve_command_targets", return_value=targets):
-        with pytest.raises(FileExistsError):
-            cli.install_shims(bin_dir=bin_dir, force=False, is_windows=False)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="symlink semantics vary on Windows")
-def test_install_shims_force_replaces_broken_symlink(tmp_path: Path):
-    targets = _fake_targets(tmp_path)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-
-    broken_target = tmp_path / "missing" / "mitmproxy"
-    (bin_dir / "mitmproxy").symlink_to(broken_target)
-
-    with patch.object(cli, "_resolve_command_targets", return_value=targets):
-        created = cli.install_shims(bin_dir=bin_dir, force=True, is_windows=False)
-
-    shim = bin_dir / "mitmproxy"
-    assert shim in created
-    assert shim.read_text(encoding="utf-8") == (
-        f'#!/usr/bin/env sh\nexec "{targets["mitmproxy"]}" "$@"\n'
-    )
-
-
-def test_main_install_shims_command(tmp_path: Path):
-    targets = _fake_targets(tmp_path)
-    bin_dir = tmp_path / "bin"
-
-    with patch.object(cli, "_resolve_command_targets", return_value=targets):
-        code = cli.main(["install-shims", "--bin-dir", str(bin_dir)])
-
-    assert code == 0
-    assert (bin_dir / "mitmproxy").exists()
-
-
-def test_main_without_command_prints_help(capsys: pytest.CaptureFixture[str]):
-    code = cli.main([])
+def test_help(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main([]) == 0
     output = capsys.readouterr().out
+    for command in ("connect", "status", "addon-path", "install-shims"):
+        assert command in output
 
-    assert code == 0
-    assert "install-shims" in output
+
+def test_version(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["--version"])
+    assert capsys.readouterr().out == f"mitmproxy-mcp {__version__}\n"
+
+
+def test_addon_path(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["addon-path"]) == 0
+    path = Path(capsys.readouterr().out.rstrip("\n"))
+    assert path.is_file()
+    # mitmproxy makes everything in this folder importable for all scripts.
+    assert [p.name for p in path.parent.glob("*.py")] == ["addon.py"]
+
+
+def test_status_without_mitmproxy(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["status"]) == 1
+    assert "mitmproxy is not running" in capsys.readouterr().out
+
+
+async def test_status(proxy: Proxy, capsys: pytest.CaptureFixture[str]) -> None:
+    # The proxy runs in this thread.
+    assert await asyncio.to_thread(cli.main, ["status"]) == 0
+    output = capsys.readouterr().out
+    assert proxy.address.removeprefix("http://") in output
+    assert ("mitmdump" if proxy.is_mitmdump else "mitmweb") in output
+    assert f"(pid {os.getpid()}, addon {__version__})" in output
+    assert os.getcwd() in output
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "web"])
+def test_ports_that_do_not_exist(port: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["connect", "--port", port])
+    assert repr(port) in capsys.readouterr().err
+
+
+def test_connect_ends_with_its_client() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "mitmproxy_mcp", "connect"],
+        input=b"",
+        capture_output=True,
+        timeout=30,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+
+
+# --- install-shims -----------------------------------------------------------
+
+
+@pytest.fixture
+def commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
+    """Commands of a Python environment. Its path is as awkward as can be."""
+    scripts = tmp_path / "my \"env\" 'x' $HOME" / "bin"
+    scripts.mkdir(parents=True)
+    result = {}
+    for name in cli.COMMANDS:
+        result[name] = scripts / name
+        result[name].write_text(f'#!/bin/sh\necho {name} "$@"\n')
+        result[name].chmod(0o755)
+    monkeypatch.setattr(cli, "_find_commands", lambda: result)
+    return result
+
+
+@pytest.fixture
+def bin_dir(tmp_path: Path, commands: dict[str, Path]) -> Path:
+    return tmp_path / "bin"
+
+
+@posix_only
+def test_shims_run_the_commands(bin_dir: Path) -> None:
+    created, backups = cli.install_shims(bin_dir)
+    assert [path.name for path in created] == list(cli.COMMANDS)
+    assert backups == []
+    for path in created:
+        output = subprocess.check_output([path, "-s", "a b", "$x"], text=True)
+        assert output == f"{path.name} -s a b $x\n"
+
+
+def test_shims_for_windows(bin_dir: Path, commands: dict[str, Path]) -> None:
+    created, _ = cli.install_shims(bin_dir, is_windows=True)
+    assert [path.name for path in created] == [f"{name}.cmd" for name in cli.COMMANDS]
+    for path, target in zip(created, commands.values(), strict=True):
+        assert path.read_text().splitlines()[-1] == f'"{target}" %*'
+
+
+@pytest.mark.parametrize(
+    "old",
+    ['#!/usr/bin/env sh\nexec "/old/env/bin/mitmproxy" "$@"\n', None],
+    ids=["version 0.1", "current version"],
+)
+@posix_only
+def test_own_shims_are_replaced(
+    bin_dir: Path, commands: dict[str, Path], old: str | None
+) -> None:
+    cli.install_shims(bin_dir)
+    if old is not None:
+        (bin_dir / "mitmproxy").write_text(old)
+    _, backups = cli.install_shims(bin_dir)
+    assert backups == []
+    output = subprocess.check_output([bin_dir / "mitmproxy"], text=True)
+    assert output == "mitmproxy\n"
+
+
+@posix_only
+def test_other_commands_are_not_lost(
+    bin_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bin_dir.mkdir()
+    (bin_dir / "mitmweb").write_text("mine")
+    (bin_dir / "mitmdump").symlink_to(tmp_path / "gone")
+
+    assert cli.main(["install-shims", "--bin-dir", str(bin_dir)]) == 1
+    error = capsys.readouterr().err
+    assert str(bin_dir / "mitmweb") in error
+    assert str(bin_dir / "mitmdump") in error
+    # Nothing is done by halves.
+    assert sorted(p.name for p in bin_dir.iterdir()) == ["mitmdump", "mitmweb"]
+
+    assert cli.main(["install-shims", "--force", "--bin-dir", str(bin_dir)]) == 0
+    assert str(bin_dir / "mitmweb.backup") in capsys.readouterr().out
+    assert (bin_dir / "mitmweb.backup").read_text() == "mine"
+    assert (bin_dir / "mitmdump.backup").is_symlink()
+    assert subprocess.check_output([bin_dir / "mitmweb"], text=True) == "mitmweb\n"
+
+    (bin_dir / "mitmweb").write_text("mine again")
+    cli.install_shims(bin_dir, force=True)
+    assert (bin_dir / "mitmweb.backup").read_text() == "mine"
+    assert (bin_dir / "mitmweb.backup2").read_text() == "mine again"
+
+
+@posix_only
+def test_a_command_is_not_replaced_with_itself(
+    commands: dict[str, Path], bin_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scripts = commands["mitmproxy"].parent
+    before = commands["mitmproxy"].read_text()
+    arguments = ["install-shims", "--force", "--bin-dir"]
+    assert cli.main([*arguments, str(scripts)]) == 0
+    assert "already run this environment" in capsys.readouterr().out
+    assert commands["mitmproxy"].read_text() == before
+
+    # uv and pipx link to the commands in their environments.
+    bin_dir.mkdir()
+    (bin_dir / "mitmproxy").symlink_to(commands["mitmproxy"])
+    assert cli.main([*arguments, str(bin_dir)]) == 0
+    assert (bin_dir / "mitmproxy").is_symlink()
+    assert (bin_dir / "mitmweb").is_file()
+    assert commands["mitmproxy"].read_text() == before
+
+
+@posix_only
+def test_notes_about_the_path(
+    bin_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    arguments = ["install-shims", "--bin-dir", str(bin_dir)]
+    # With this environment activated, but it won't be in the next terminal.
+    active = sysconfig.get_path("scripts")
+    for path in ("/nowhere", f"{active}:/nowhere"):
+        monkeypatch.setenv("PATH", path)
+        assert cli.main(arguments) == 0
+        assert "is not in your PATH" in capsys.readouterr().out
+
+    for path in (str(bin_dir), f"{active}:{bin_dir}"):
+        monkeypatch.setenv("PATH", path)
+        assert cli.main(arguments) == 0
+        assert "Note" not in capsys.readouterr().out
+
+    first = tmp_path / "homebrew" / "mitmproxy"
+    first.parent.mkdir()
+    first.write_text("")
+    first.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{first.parent}:{bin_dir}")
+    assert cli.main(arguments) == 0
+    assert f"mitmproxy still runs {first}" in capsys.readouterr().out
+
+
+def test_commands_of_this_environment() -> None:
+    found = cli._find_commands()
+    assert list(found) == list(cli.COMMANDS)
+    assert all(path.is_file() for path in found.values())
+
+
+def test_mitmproxy_is_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli.sysconfig, "get_path", lambda name: str(tmp_path))
+    assert cli.main(["install-shims", "--bin-dir", str(tmp_path / "bin")]) == 1
+    assert "Could not find 'mitmproxy'" in capsys.readouterr().err
+    assert not (tmp_path / "bin").exists()

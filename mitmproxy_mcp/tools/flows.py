@@ -1,797 +1,280 @@
-"""MCP tools for querying captured HTTP traffic flows."""
+"""MCP tools for querying captured traffic."""
 
-from typing import List, Any, Dict
+import asyncio
 import json
-from datetime import datetime
+from collections import Counter
+from typing import Any
 
-import mcp.types as types
-from mitmproxy import ctx, hooks
+from mitmproxy import http, tcp, udp
 
+from ..definitions import BODY_LIMIT
+from ..har import save_har
+from ..search import Search, address, everything, headers
+from ..serialize import (
+    describe,
+    describe_request,
+    describe_response,
+    format_time,
+    message_text,
+    state,
+    summarize,
+)
+from ..server import ToolError
 from ..storage import get_storage
-from ..models import FlowDetail, RequestModel, ResponseModel
-from ..privacy import get_redaction_engine
-from ..view_sync import should_sync_action
+from ..view_sync import get_view, notify_updated, program
+from .common import find_flow, find_http_flow
+
+# Larger HAR exports are saved to a file. Models can't read that much at once.
+INLINE_HAR_SIZE = 50_000
 
 
-# Tool definitions for MCP server registration
-FLOW_TOOLS: List[types.Tool] = [
-    types.Tool(
-        name="get_flows",
-        description="List captured HTTP flows with pagination and filtering",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "offset": {
-                    "type": "integer",
-                    "description": "Number of flows to skip (default 0)",
-                    "default": 0,
-                    "minimum": 0,
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum flows to return (default 100, max 500)",
-                    "default": 100,
-                    "minimum": 1,
-                    "maximum": 500,
-                },
-                "method": {
-                    "type": "string",
-                    "description": "Filter by HTTP method (GET, POST, etc.)",
-                },
-                "url_pattern": {
-                    "type": "string",
-                    "description": "Filter by URL regex pattern",
-                },
-                "status_code": {
-                    "type": "integer",
-                    "description": "Filter by response status code",
-                },
-            },
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="get_flow_by_id",
-        description="Get complete details of a single flow by its ID",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "Unique flow identifier",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="search_flows",
-        description="Search flows by regex pattern across URL, method, status, and headers",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "pattern": {
-                    "type": "string",
-                    "description": "Regex pattern to search for",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum results to return (default 100)",
-                    "default": 100,
-                    "minimum": 1,
-                    "maximum": 500,
-                },
-            },
-            "required": ["pattern"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="get_flow_request",
-        description="Get only the request portion of a flow",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "Unique flow identifier",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="get_flow_response",
-        description="Get only the response portion of a flow",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "Unique flow identifier",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="mark_flow",
-        description="Mark a flow in mitmproxy (equivalent to marking from UI)",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "Unique flow identifier",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="unmark_flow",
-        description="Remove mark from a flow in mitmproxy",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "Unique flow identifier",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="focus_flow",
-        description="Move mitmproxy view focus to a specific visible flow by ID",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "Unique flow identifier",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="focus_flow_index",
-        description="Move mitmproxy view focus by visible list index (supports negative indices, e.g. -1 for last)",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "index": {
-                    "type": "integer",
-                    "description": "Zero-based index in current visible view. Negative values count from end.",
-                },
-            },
-            "required": ["index"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="clear_flows",
-        description="Clear all stored flows and clear mitmproxy's flow view when enabled by mcp_view_sync_actions (action: clear)",
-        inputSchema={
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="get_flow_count",
-        description="Get total number of stored flows",
-        inputSchema={
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="export_flows",
-        description="Export flows to HAR (HTTP Archive) format",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_ids": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of flow IDs to export. Exports all if not provided.",
-                },
-            },
-            "additionalProperties": False,
-        },
-    ),
-]
+async def _get_flows(arguments: dict[str, Any]) -> dict[str, Any]:
+    offset, limit = arguments.get("offset", 0), arguments.get("limit", 50)
+    kind = arguments.get("type", "http")
+    everything_captured = get_storage().all()
+    flows = [f for f in everything_captured if kind in (f.type, "all")]
 
-
-def _flow_to_summary(flow: Any) -> Dict[str, Any]:
-    """Convert mitmproxy flow to summary dict."""
-    return {
-        "id": flow.id,
-        "method": flow.request.method,
-        "url": flow.request.url,
-        "status_code": flow.response.status_code if flow.response else None,
-        "timestamp": datetime.fromtimestamp(flow.timestamp_start).isoformat(),
-    }
-
-
-def _flow_to_har_entry(flow: Any) -> Dict[str, Any]:
-    """Convert a single mitmproxy flow to HAR entry format.
-
-    HAR 1.2 spec: http://www.softwareishard.com/blog/har-12-spec/
-    """
-    request = flow.request
-    response = flow.response
-
-    # Request headers
-    request_headers = [
-        {"name": name, "value": value} for name, value in request.headers.items()
-    ]
-
-    # Request query string
-    query_string = []
-    if request.query:
-        query_string = [
-            {"name": name, "value": value} for name, value in request.query.items()
+    if arguments.get("marked"):
+        flows = [f for f in flows if f.marked]
+    if "method" in arguments:
+        method = arguments["method"].upper()
+        flows = [
+            f
+            for f in flows
+            if isinstance(f, http.HTTPFlow) and f.request.method.upper() == method
         ]
+    if "status_code" in arguments:
+        status_code = arguments["status_code"]
+        flows = [
+            f
+            for f in flows
+            if isinstance(f, http.HTTPFlow)
+            and f.response is not None
+            and f.response.status_code == status_code
+        ]
+    note = None
+    if arguments.get("url_pattern"):
+        search = Search(arguments["url_pattern"])
+        flows = [match.flow for match in await search.run(flows, address)]
+        note = search.note
 
-    # Request post data
-    post_data = None
-    if request.content:
-        content_type = request.headers.get("content-type", "")
-        try:
-            text = request.content.decode("utf-8")
-        except UnicodeDecodeError:
-            text = "<binary content>"
-        post_data = {
-            "mimeType": content_type,
+    page = flows[offset : offset + limit]
+    result: dict[str, Any] = {
+        "total": len(flows),
+        "offset": offset,
+        "limit": limit,
+        "count": len(page),
+        "flows": [summarize(flow) for flow in page],
+    }
+    others = Counter(f.type for f in everything_captured if kind not in (f.type, "all"))
+    if others:
+        result["flows_of_other_types"] = others
+    if note is not None:
+        result["note"] = note
+    return result
+
+
+async def _search_flows(arguments: dict[str, Any]) -> dict[str, Any]:
+    offset, limit = arguments.get("offset", 0), arguments.get("limit", 50)
+    texts_of = everything if arguments.get("include_bodies") else headers
+    search = Search(arguments["pattern"])
+    matches = await search.run(get_storage().all(), texts_of)
+
+    page = matches[offset : offset + limit]
+    shown = await search.show(page, texts_of)
+    result: dict[str, Any] = {
+        "pattern": arguments["pattern"],
+        "total": len(matches),
+        "offset": offset,
+        "count": len(page),
+        "flows": [
+            {**summarize(match.flow), "match": where}
+            for match, where in zip(page, shown)
+        ],
+    }
+    if search.note is not None:
+        result["note"] = search.note
+    elif not matches and texts_of is headers:
+        result["note"] = "Bodies were not searched. Set include_bodies to do that."
+    return result
+
+
+async def _get_flow_messages(arguments: dict[str, Any]) -> dict[str, Any]:
+    flow = find_flow(arguments["flow_id"])
+    messages: Any
+    if isinstance(flow, http.HTTPFlow) and flow.websocket is not None:
+        messages, kind = flow.websocket.messages, "websocket"
+    elif isinstance(flow, (tcp.TCPFlow, udp.UDPFlow)):
+        messages, kind = flow.messages, flow.type
+    else:
+        raise ToolError(f"Not a WebSocket, TCP or UDP flow: {flow.id}")
+
+    offset = arguments.get("offset", 0)
+    if offset < 0:
+        offset = max(len(messages) + offset, 0)
+    page = messages[offset : offset + arguments.get("limit", 50)]
+    message_limit = arguments.get("message_limit", 500)
+
+    shown = []
+    for index, message in enumerate(page, offset):
+        text, note = await message_text(message, flow, message_limit)
+        entry = {
+            "index": index,
+            "from": "client" if message.from_client else "server",
+            "timestamp": format_time(message.timestamp),
+            "size": len(message.content),
             "text": text,
         }
-
-    # Build request entry
-    har_request = {
-        "method": request.method,
-        "url": request.url,
-        "httpVersion": f"HTTP/{request.http_version}",
-        "cookies": [],  # TODO: parse cookies if needed
-        "headers": request_headers,
-        "queryString": query_string,
-        "headersSize": -1,  # Unknown
-        "bodySize": len(request.content) if request.content else 0,
+        if note is not None:
+            entry["note"] = note
+        if getattr(message, "dropped", False):
+            entry["dropped"] = True
+        shown.append(entry)
+        await asyncio.sleep(0)  # Decoding many takes a while. Let traffic through.
+    return {
+        "flow_id": flow.id,
+        "type": kind,
+        "total": len(messages),
+        "offset": offset,
+        "count": len(shown),
+        "messages": shown,
     }
-    if post_data:
-        har_request["postData"] = post_data
 
-    # Build response entry
-    if response:
-        response_headers = [
-            {"name": name, "value": value} for name, value in response.headers.items()
+
+def _set_marker(flow_id: str, marker: str) -> dict[str, Any]:
+    flow = find_flow(flow_id)
+    flow.marked = marker
+    notify_updated(flow)
+    return {
+        "status": "success",
+        "flow_id": flow_id,
+        "marker": marker,
+        "message": "Flow marked" if marker else "Flow unmarked",
+    }
+
+
+def _focus(arguments: dict[str, Any]) -> dict[str, Any]:
+    view = get_view()
+    if view is None or program() != "mitmproxy":
+        raise ToolError(
+            "Only the mitmproxy console has a focus that tools can move. "
+            f"This is {program()}."
+        )
+    if "flow_id" in arguments:
+        flow = find_flow(arguments["flow_id"])
+        if flow not in view:
+            raise ToolError(f"Flow is hidden by the current view filter: {flow.id}")
+    else:
+        index = arguments["index"]
+        if not -len(view) <= index < len(view):
+            raise ToolError(f"index out of bounds: {index}", view_length=len(view))
+        flow = view[index % len(view)]
+
+    view.focus.flow = flow
+    return {
+        "status": "success",
+        "flow_id": flow.id,
+        "focus_index": view.focus.index,
+        "message": "Focused flow in mitmproxy view",
+    }
+
+
+def _clear_flows() -> dict[str, Any]:
+    cleared, kept = get_storage().clear()
+    result: dict[str, Any] = {
+        "cleared": cleared,
+        "message": f"Cleared {cleared} flows",
+    }
+    if kept:
+        result["kept"] = Counter(state(flow) for flow in kept)
+        result["note"] = "Flows that are not over yet were kept."
+        if "paused" in result["kept"]:
+            result["note"] += (
+                " The clients of paused flows are waiting. Use resume_flow, resume_all "
+                "or drop_flow."
+            )
+    return result
+
+
+async def _export_flows(arguments: dict[str, Any]) -> dict[str, Any]:
+    if "flow_ids" in arguments:
+        flows = [find_http_flow(flow_id) for flow_id in arguments["flow_ids"]]
+    else:
+        flows = [
+            flow
+            for flow in reversed(get_storage().all())
+            if isinstance(flow, http.HTTPFlow)
         ]
 
-        # Response content
-        content_type = response.headers.get("content-type", "")
-        response_content = {
-            "size": len(response.content) if response.content else 0,
-            "mimeType": content_type,
-        }
-        if response.content:
-            try:
-                response_content["text"] = response.content.decode("utf-8")
-            except UnicodeDecodeError:
-                import base64
-
-                response_content["text"] = base64.b64encode(response.content).decode(
-                    "ascii"
-                )
-                response_content["encoding"] = "base64"
-
-        har_response = {
-            "status": response.status_code,
-            "statusText": response.reason or "",
-            "httpVersion": f"HTTP/{response.http_version}",
-            "cookies": [],
-            "headers": response_headers,
-            "content": response_content,
-            "redirectURL": response.headers.get("location", ""),
-            "headersSize": -1,
-            "bodySize": len(response.content) if response.content else 0,
-        }
-    else:
-        har_response = {
-            "status": 0,
-            "statusText": "",
-            "httpVersion": "HTTP/1.1",
-            "cookies": [],
-            "headers": [],
-            "content": {"size": 0, "mimeType": ""},
-            "redirectURL": "",
-            "headersSize": -1,
-            "bodySize": 0,
-        }
-
-    # Calculate timings
-    started = datetime.fromtimestamp(request.timestamp_start)
-    wait_time = 0
-    receive_time = 0
-    if response:
-        if response.timestamp_start:
-            wait_time = int((response.timestamp_start - request.timestamp_end) * 1000)
-        if response.timestamp_end:
-            receive_time = int(
-                (response.timestamp_end - response.timestamp_start) * 1000
-            )
-
-    timings = {
-        "send": 0,  # Time to send request (not tracked)
-        "wait": max(0, wait_time),  # Time waiting for response
-        "receive": max(0, receive_time),  # Time receiving response
-    }
-
-    total_time = timings["send"] + timings["wait"] + timings["receive"]
-
-    return {
-        "startedDateTime": started.isoformat() + "Z",
-        "time": total_time,
-        "request": har_request,
-        "response": har_response,
-        "cache": {},
-        "timings": timings,
-    }
+    path, failed = await save_har(flows)
+    size = path.stat().st_size
+    result: dict[str, Any] = {}
+    if size <= INLINE_HAR_SIZE and not arguments.get("to_file"):
+        result = json.loads(path.read_text(encoding="utf-8"))
+        # The result has a line for each value, which can take twice as much.
+        if len(json.dumps(result, indent=2)) <= INLINE_HAR_SIZE:
+            path.unlink()
+        else:
+            result = {}
+    if not result:
+        result = {"path": str(path), "entries": len(flows) - len(failed), "size": size}
+    if failed:
+        result["failed_flow_ids"] = failed
+    return result
 
 
-def _clear_mitmproxy_view() -> None:
-    if not should_sync_action("clear", getattr(ctx, "options", None)):
-        return
-
-    view_addon = _get_view_addon()
-    if view_addon is None:
-        return
-
-    try:
-        if hasattr(view_addon, "clear"):
-            view_addon.clear()
-    except Exception:
-        pass
-
-
-def _get_view_addon() -> Any:
-    master = getattr(ctx, "master", None)
-    if master is None:
-        return None
-
-    addons = getattr(master, "addons", None)
-    if addons is None:
-        return None
-
-    try:
-        return addons.get("view")
-    except Exception:
-        return None
-
-
-def _notify_flow_updated(flow: Any) -> None:
-    master = getattr(ctx, "master", None)
-    if master is None:
-        return
-
-    addons = getattr(master, "addons", None)
-    if addons is None:
-        return
-
-    trigger = getattr(addons, "trigger", None)
-    if not callable(trigger):
-        return
-
-    try:
-        trigger(hooks.UpdateHook([flow]))
-    except Exception:
-        pass
-
-
-def _focus_flow_in_view(flow: Any) -> Dict[str, Any]:
-    view_addon = _get_view_addon()
-    if view_addon is None:
-        return {"error": "mitmproxy view addon is unavailable"}
-
-    try:
-        in_view = flow in view_addon
-    except Exception:
-        return {"error": "Unable to inspect mitmproxy view state"}
-
-    if not in_view:
-        view_store = getattr(view_addon, "_store", None)
-        if isinstance(view_store, dict) and flow.id in view_store:
-            return {"error": "Flow exists but is hidden by current view filter"}
-        return {"error": "Flow is not present in current mitmproxy view"}
-
-    try:
-        view_addon.focus.flow = flow
-        focus_index = view_addon.focus.index
-    except Exception:
-        return {"error": "Failed to focus flow in mitmproxy view"}
-
-    return {
-        "status": "success",
-        "flow_id": flow.id,
-        "focus_index": focus_index,
-        "message": "Focused flow in mitmproxy view",
-    }
-
-
-def _focus_view_index(index: int) -> Dict[str, Any]:
-    view_addon = _get_view_addon()
-    if view_addon is None:
-        return {"error": "mitmproxy view addon is unavailable"}
-
-    try:
-        view_length = len(view_addon)
-    except Exception:
-        return {"error": "Unable to read mitmproxy view length"}
-
-    if view_length <= 0:
-        return {"error": "No visible flows in current mitmproxy view"}
-
-    focus_index = index if index >= 0 else view_length + index
-    if focus_index < 0 or focus_index >= view_length:
-        return {
-            "error": f"index out of bounds: {index}",
-            "view_length": view_length,
-        }
-
-    try:
-        flow = view_addon[focus_index]
-        view_addon.focus.flow = flow
-    except Exception:
-        return {"error": "Failed to focus flow by index in mitmproxy view"}
-
-    return {
-        "status": "success",
-        "flow_id": flow.id,
-        "focus_index": focus_index,
-        "message": "Focused flow in mitmproxy view",
-    }
-
-
-def _set_flow_source(flow: Any, source: str) -> None:
-    metadata = getattr(flow, "metadata", None)
-    if isinstance(metadata, dict):
-        metadata["mcp_source"] = source
-
-
-def _get_flow_source(flow: Any) -> str | None:
-    metadata = getattr(flow, "metadata", None)
-    if isinstance(metadata, dict):
-        source = metadata.get("mcp_source")
-        if isinstance(source, str):
-            return source
-    return None
-
-
-def _sync_storage_from_mitmproxy_view(storage: Any) -> None:
-    view_addon = _get_view_addon()
-    if view_addon is None:
-        return
-
-    view_store = getattr(view_addon, "_store", None)
-    if not isinstance(view_store, dict):
-        return
-
-    view_flows = []
-    for flow in view_store.values():
-        if not getattr(flow, "id", None):
-            continue
-        if not getattr(flow, "request", None):
-            continue
-        view_flows.append(flow)
-
-    view_ids = {flow.id for flow in view_flows}
-    options = getattr(ctx, "options", None)
-    keep_detached_mcp_tool_flows = not should_sync_action("replay", options)
-
-    for flow in view_flows:
-        _set_flow_source(flow, "mitmproxy")
-        storage.add(flow)
-
-    for flow_id in storage.ids():
-        if flow_id in view_ids:
-            continue
-
-        flow = storage.get(flow_id)
-        if flow is None:
-            continue
-        if _get_flow_source(flow) == "mcp_tool" and keep_detached_mcp_tool_flows:
-            continue
-
-        storage.remove(flow_id)
-
-
-async def handle_flow_tool(
-    name: str, arguments: Dict[str, Any]
-) -> List[types.TextContent]:
-    """Handle flow-related MCP tool calls.
-
-    Args:
-        name: Tool name
-        arguments: Tool arguments
-
-    Returns:
-        List of TextContent with JSON result
-    """
-    storage = get_storage()
-    _sync_storage_from_mitmproxy_view(storage)
-
+async def handle_flow_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Run a flow tool. The arguments have been checked against its schema."""
     if name == "get_flows":
-        offset = arguments.get("offset", 0)
-        limit = min(arguments.get("limit", 100), 500)
-        method = arguments.get("method")
-        url_pattern = arguments.get("url_pattern")
-        status_code = arguments.get("status_code")
-
-        flows = storage.get_all(
-            offset=offset,
-            limit=limit,
-            method=method,
-            url_pattern=url_pattern,
-            status_code=status_code,
-        )
-
-        summaries = [_flow_to_summary(f) for f in flows]
-
-        engine = get_redaction_engine()
-        if engine:
-            summaries = [engine.redact_flow_summary(s) for s in summaries]
-
-        result = {
-            "total": storage.count(),
-            "offset": offset,
-            "limit": limit,
-            "count": len(summaries),
-            "flows": summaries,
-        }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        return await _get_flows(arguments)
 
     elif name == "get_flow_by_id":
-        flow_id = arguments.get("flow_id")
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
-
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        detail = FlowDetail.from_mitmproxy(flow)
-        detail_dict = json.loads(detail.model_dump_json())
-
-        engine = get_redaction_engine()
-        if engine:
-            detail_dict = engine.redact_flow_detail(detail_dict)
-
-        return [types.TextContent(type="text", text=json.dumps(detail_dict, indent=2))]
+        flow = find_flow(arguments["flow_id"])
+        return await describe(flow, limit=arguments.get("body_limit", BODY_LIMIT))
 
     elif name == "search_flows":
-        pattern = arguments.get("pattern")
-        if not pattern:
-            return [
-                types.TextContent(type="text", text='{"error": "pattern is required"}')
-            ]
+        return await _search_flows(arguments)
 
-        limit = min(arguments.get("limit", 100), 500)
-        flows = storage.search(pattern)[:limit]
-
-        summaries = [_flow_to_summary(f) for f in flows]
-
-        engine = get_redaction_engine()
-        if engine:
-            summaries = [engine.redact_flow_summary(s) for s in summaries]
-
-        result = {
-            "pattern": pattern,
-            "count": len(summaries),
-            "flows": summaries,
+    elif name in ("get_flow_request", "get_flow_response"):
+        http_flow = find_http_flow(arguments["flow_id"])
+        part = {
+            "offset": arguments.get("body_offset", 0),
+            "limit": arguments.get("body_limit", BODY_LIMIT),
+            "encoding": arguments.get("body_encoding", "text"),
         }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        if name == "get_flow_request":
+            return await describe_request(http_flow, **part)
+        if http_flow.response is None:
+            if http_flow.error is not None:
+                raise ToolError(f"The request failed: {http_flow.error.msg}")
+            raise ToolError(f"No response yet for flow: {http_flow.id}")
+        return await describe_response(http_flow, **part)
 
-    elif name == "get_flow_request":
-        flow_id = arguments.get("flow_id")
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
-
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        request = RequestModel.from_mitmproxy(flow.request)
-        request_dict = json.loads(request.model_dump_json())
-
-        engine = get_redaction_engine()
-        if engine:
-            request_dict = engine.redact_request_model(request_dict)
-
-        return [types.TextContent(type="text", text=json.dumps(request_dict, indent=2))]
-
-    elif name == "get_flow_response":
-        flow_id = arguments.get("flow_id")
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
-
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        if not flow.response:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f'{{"error": "No response yet for flow: {flow_id}"}}',
-                )
-            ]
-
-        response = ResponseModel.from_mitmproxy(flow.response)
-        response_dict = json.loads(response.model_dump_json())
-
-        engine = get_redaction_engine()
-        if engine:
-            response_dict = engine.redact_response_model(response_dict)
-
-        return [
-            types.TextContent(type="text", text=json.dumps(response_dict, indent=2))
-        ]
+    elif name == "get_flow_messages":
+        return await _get_flow_messages(arguments)
 
     elif name == "mark_flow":
-        flow_id = arguments.get("flow_id")
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
-
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        flow.marked = ":default:"
-        _notify_flow_updated(flow)
-
-        result = {
-            "status": "success",
-            "flow_id": flow_id,
-            "marker": flow.marked,
-            "message": "Flow marked",
-        }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        return _set_marker(arguments["flow_id"], ":default:")
 
     elif name == "unmark_flow":
-        flow_id = arguments.get("flow_id")
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
+        return _set_marker(arguments["flow_id"], "")
 
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        flow.marked = ""
-        _notify_flow_updated(flow)
-
-        result = {
-            "status": "success",
-            "flow_id": flow_id,
-            "marker": "",
-            "message": "Flow unmarked",
-        }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-
-    elif name == "focus_flow":
-        flow_id = arguments.get("flow_id")
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
-
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        result = _focus_flow_in_view(flow)
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-
-    elif name == "focus_flow_index":
-        index = arguments.get("index")
-        if not isinstance(index, int):
-            return [
-                types.TextContent(
-                    type="text", text='{"error": "index must be an integer"}'
-                )
-            ]
-
-        result = _focus_view_index(index)
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+    elif name in ("focus_flow", "focus_flow_index"):
+        return _focus(arguments)
 
     elif name == "clear_flows":
-        count = storage.clear()
-        _clear_mitmproxy_view()
-        result = {"cleared": count, "message": f"Cleared {count} flows"}
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        return _clear_flows()
 
     elif name == "get_flow_count":
-        count = storage.count()
-        max_flows = storage.max_flows
-        result = {"count": count, "max_flows": max_flows}
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-
-    elif name == "export_flows":
-        flow_ids = arguments.get("flow_ids")
-
-        if flow_ids:
-            # Export specific flows
-            flows = []
-            for fid in flow_ids:
-                flow = storage.get(fid)
-                if flow:
-                    flows.append(flow)
-        else:
-            # Export all flows
-            flows = storage.get_all(offset=0, limit=storage.max_flows)
-
-        entries = [_flow_to_har_entry(f) for f in flows]
-
-        engine = get_redaction_engine()
-        if engine:
-            entries = [engine.redact_har_entry(e) for e in entries]
-
-        har = {
-            "log": {
-                "version": "1.2",
-                "creator": {
-                    "name": "mitmproxy-mcp",
-                    "version": "0.1.0",
-                },
-                "entries": entries,
-            }
+        storage = get_storage()
+        flows = storage.all()
+        return {
+            "count": len(flows),
+            "by_type": Counter(flow.type for flow in flows),
+            "max_flows": storage.max_flows,
         }
 
-        return [types.TextContent(type="text", text=json.dumps(har, indent=2))]
+    elif name == "export_flows":
+        return await _export_flows(arguments)
 
-    else:
-        return [
-            types.TextContent(type="text", text=f'{{"error": "Unknown tool: {name}"}}')
-        ]
+    raise ToolError(f"Unknown tool: {name}")

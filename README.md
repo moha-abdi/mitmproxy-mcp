@@ -1,123 +1,118 @@
 # mitmproxy-mcp
 
 [![CI](https://github.com/moha-abdi/mitmproxy-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/moha-abdi/mitmproxy-mcp/actions/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-MCP server for [mitmproxy](https://github.com/mitmproxy/mitmproxy) that lets any MCP client analyze, intercept, and replay HTTP/HTTPS traffic.
+Lets any MCP client analyze, intercept, and replay the HTTP/HTTPS traffic in your running [mitmproxy](https://github.com/mitmproxy/mitmproxy).
 
 ## What is this
 
-mitmproxy-mcp runs as a mitmproxy addon. It embeds an [MCP](https://modelcontextprotocol.io/) server directly in the proxy process, giving AI agents access to 24 tools for traffic analysis, request replay, interception control, and proxy configuration.
+mitmproxy-mcp is a mitmproxy addon with an [MCP](https://modelcontextprotocol.io/) server inside. You use `mitmproxy`, `mitmweb` or `mitmdump` as usual, and your AI agent gets 25 tools to read the captured traffic, send requests again with changes, and pause live traffic to edit it. The agent sees the same flows as you do, and you see what it sends.
 
-All captured data stays in-memory. Sensitive values (tokens, passwords, API keys, JWTs) are automatically redacted before being sent to the AI.
+- **Open your agent in as many places as you like.** They can all use the same mitmproxy at once. Several mitmproxies side by side work too.
+- **Start things in any order.** The agent connects even when mitmproxy isn't running, and doesn't notice when you restart it.
+- **Not only HTTP.** WebSocket messages, DNS, TCP and UDP can be read as well, and protobuf, gRPC and MessagePack bodies are decoded.
+- **Credentials can be hidden** from the agent. This is [off by default](#privacy).
 
 ## Installation
 
-```bash
-git clone https://github.com/moha-abdi/mitmproxy-mcp.git
-cd mitmproxy-mcp
+You need Python 3.12 or newer. mitmproxy 12.3 or a later 12.x has to be in the same Python environment as this addon, so the first step installs both.
 
-python3.10 -m venv .venv
-source .venv/bin/activate
+### 1. Install both together
 
-uv pip install -e ".[dev]"
-
-# one-time: make mitmproxy/mitmdump/mitmweb use this env
-# (prevents missing addon deps like `mcp` when system mitmproxy is used)
-mitmproxy-mcp install-shims --force
-```
-
-Requires Python 3.10+ and mitmproxy >= 10.0.0.
-
-## Agent Skill (optional)
-
-This repo also ships a skill definition in `SKILL.md` for the `npx skills` ecosystem.
-
-Install it with:
+With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-npx skills add moha-abdi/mitmproxy-mcp
+uv tool install --python 3.13 --with-executables-from mitmproxy \
+  "git+https://github.com/moha-abdi/mitmproxy-mcp"
 ```
 
-After installing, compatible coding agents can load the `mitmproxy-mcp` skill and get project-specific usage guidance.
+Or with [pipx](https://pipx.pypa.io/):
 
-## Setup
+```bash
+pipx install mitmproxy
+pipx inject --include-apps mitmproxy "git+https://github.com/moha-abdi/mitmproxy-mcp"
+```
 
-### 1. Configure mitmproxy
+pipx uses your default Python. If that is older than 3.12, add `--python python3.13` to the first command.
 
-Create or edit `~/.mitmproxy/config.yaml`:
+You now have the commands `mitmproxy`, `mitmweb`, `mitmdump` and `mitmproxy-mcp`. If you already had a mitmproxy from Homebrew, your Linux distribution or mitmproxy.org, uninstall it or make sure that the new one comes first in your `PATH`. The old one can't load the addon, because it doesn't have the packages that the addon needs.
+
+`pip install mitmproxy-mcp` gets you a different project with the same name.
+
+### 2. Load the addon in mitmproxy
+
+`mitmproxy-mcp addon-path` prints the path of the script to load. Put it in `~/.mitmproxy/config.yaml`. Create the folder and the file if they aren't there. If the file already has a `scripts` list, add the path to that:
 
 ```yaml
 scripts:
-  - /absolute/path/to/mitmproxy-mcp/addon.py
-
-mcp_transport: sse
-mcp_port: 9011
+  - /the/path/that/was/printed/addon.py
 ```
 
-### 2. Start mitmproxy
+Then start `mitmproxy`, `mitmweb` or `mitmdump` as usual. `mitmproxy-mcp status` shows whether it worked:
 
-```bash
-mitmproxy      # interactive TUI
-mitmweb        # web interface
-mitmdump       # headless
+```
+mitmproxy (pid 4242, addon 0.2.0)
+  MCP     http://127.0.0.1:9011/mcp
+  Proxy   regular at *:8080
+  Folder  /home/you/project
 ```
 
-The MCP server starts automatically on `http://localhost:9011/sse`.
-If the command still resolves to a system install, ensure your shim directory (default `~/.local/bin`) is earlier in `PATH`, then restart the terminal.
+To try it without changing your config: `mitmproxy -s "$(mitmproxy-mcp addon-path)"`
 
 ### 3. Connect your AI client
 
-All clients connect to the same SSE endpoint. Make sure mitmproxy is running before connecting.
+Clients run `mitmproxy-mcp connect`, which finds your mitmproxy by itself.
 
 <details>
 <summary><b>OpenCode</b></summary>
 
-OpenCode's local type bridges via [supergateway](https://github.com/supercorp-ai/supergateway). Requires Node.js.
+```bash
+opencode mcp add --global mitmproxy -- mitmproxy-mcp connect
+```
 
-Add to `opencode.json` in your project root, or `~/.config/opencode/opencode.json` globally:
+Or in `~/.config/opencode/opencode.json`, or `opencode.json` in your project:
 
 ```json
 {
   "mcp": {
-    "mitmproxy": {
-      "type": "local",
-      "command": ["npx", "-y", "supergateway", "--sse", "http://127.0.0.1:9011/sse"],
-      "enabled": true
+    "servers": {
+      "mitmproxy": {
+        "type": "local",
+        "command": ["mitmproxy-mcp", "connect"]
+      }
     }
   }
 }
 ```
+
+In OpenCode 1.x, put `mitmproxy` directly in `mcp`, without `servers`.
 
 </details>
 
 <details>
 <summary><b>Claude Code</b></summary>
 
-Via the CLI (project-level):
-
 ```bash
-claude mcp add --transport sse mitmproxy http://localhost:9011/sse
+claude mcp add --scope user mitmproxy -- mitmproxy-mcp connect
 ```
 
-To add globally across all projects:
+</details>
+
+<details>
+<summary><b>Codex</b></summary>
 
 ```bash
-claude mcp add --scope user --transport sse mitmproxy http://localhost:9011/sse
+codex mcp add mitmproxy -- mitmproxy-mcp connect
 ```
 
-Or add manually to `~/.claude.json`:
+Or in `~/.codex/config.toml`:
 
-```json
-{
-  "mcpServers": {
-    "mitmproxy": {
-      "type": "sse",
-      "url": "http://localhost:9011/sse"
-    }
-  }
-}
+```toml
+[mcp_servers.mitmproxy]
+command = "mitmproxy-mcp"
+args = ["connect"]
 ```
 
 </details>
@@ -125,30 +120,15 @@ Or add manually to `~/.claude.json`:
 <details>
 <summary><b>Cursor</b></summary>
 
-Add to `.cursor/mcp.json` in your project root:
+In `~/.cursor/mcp.json`, or `.cursor/mcp.json` in your project:
 
 ```json
 {
   "mcpServers": {
     "mitmproxy": {
-      "url": "http://localhost:9011/sse"
-    }
-  }
-}
-```
-
-</details>
-
-<details>
-<summary><b>Windsurf</b></summary>
-
-Add to `~/.codeium/windsurf/mcp_config.json`:
-
-```json
-{
-  "mcpServers": {
-    "mitmproxy": {
-      "url": "http://localhost:9011/sse"
+      "type": "stdio",
+      "command": "mitmproxy-mcp",
+      "args": ["connect"]
     }
   }
 }
@@ -159,14 +139,44 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
 <details>
 <summary><b>VS Code (Copilot)</b></summary>
 
-Add to `.vscode/mcp.json` in your project root:
+In `.mcp.json` in your project:
 
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "mitmproxy": {
-      "type": "http",
-      "url": "http://localhost:9011/sse"
+      "type": "stdio",
+      "command": "mitmproxy-mcp",
+      "args": ["connect"]
+    }
+  }
+}
+```
+
+For all projects, use `~/.copilot/mcp-config.json` instead, and add `"tools": ["*"]` after `args`.
+
+</details>
+
+<details>
+<summary><b>Gemini CLI</b></summary>
+
+```bash
+gemini mcp add -s user mitmproxy mitmproxy-mcp connect
+```
+
+</details>
+
+<details>
+<summary><b>Devin Desktop (formerly Windsurf)</b></summary>
+
+In `~/.config/devin/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "mitmproxy": {
+      "command": "mitmproxy-mcp",
+      "args": ["connect"]
     }
   }
 }
@@ -177,178 +187,201 @@ Add to `.vscode/mcp.json` in your project root:
 <details>
 <summary><b>Claude Desktop</b></summary>
 
-Claude Desktop doesn't natively support SSE, so we use [supergateway](https://github.com/supercorp-ai/supergateway) to bridge SSE to STDIO. Requires Node.js.
-
-Add to your config (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `%APPDATA%\Claude\claude_desktop_config.json` on Windows):
+In `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, or `%APPDATA%\Claude\claude_desktop_config.json` on Windows. Use the full path of the command, which `which mitmproxy-mcp` prints (`where mitmproxy-mcp` on Windows):
 
 ```json
 {
   "mcpServers": {
     "mitmproxy": {
-      "command": "npx",
-      "args": ["-y", "supergateway", "--sse", "http://127.0.0.1:9011/sse"]
+      "command": "/full/path/to/mitmproxy-mcp",
+      "args": ["connect"]
     }
   }
 }
 ```
 
+Quit Claude Desktop completely and start it again.
+
 </details>
 
 <details>
-<summary><b>Other clients</b></summary>
+<summary><b>Other clients, and connecting by URL</b></summary>
 
-Any MCP client that supports SSE transport can connect directly to:
+Any client that can start an MCP server on stdio can run `mitmproxy-mcp connect`.
 
-```
-http://localhost:9011/sse
-```
+Clients that connect to a URL can use `http://127.0.0.1:9011/mcp` (Streamable HTTP), or `http://127.0.0.1:9011/sse` if they only know the older SSE transport. A URL only works while mitmproxy is running, and only for the mitmproxy that has this port.
 
-If your client only supports STDIO, use [supergateway](https://github.com/supercorp-ai/supergateway) to bridge:
+A client can also start a proxy of its own. Have it run this, with the path that `mitmproxy-mcp addon-path` prints and a port that is free:
 
 ```bash
-npx -y supergateway --sse http://127.0.0.1:9011/sse
+mitmdump -q -p 8082 -s /the/path/that/was/printed/addon.py --set mcp_transport=stdio
 ```
 
 </details>
 
+## Several mitmproxies at once
+
+Start the second one with another proxy port, such as `mitmproxy -p 8082`. A second `mitmweb` also needs another port for its web page: `mitmweb -p 8082 --web-port 8083`. Every mitmproxy gets an MCP port of its own: 9011, or the next free one. When more than one is running, the agent uses the one that was started in the same folder as the agent. If that doesn't settle it, the agent sees a list of them with `list_instances` and picks one with `select_instance`. Before its tools go on with another mitmproxy than before, the agent is told.
+
+To tie a client to one mitmproxy, give that mitmproxy a fixed `mcp_port`, such as 9100, and have the client run `mitmproxy-mcp connect --port 9100`. It then uses no other one.
+
 ## Tools
 
-### Flow tools (12)
+### Flow tools (13)
 
 | Tool | Description |
 |------|-------------|
-| `get_flows` | List captured flows with pagination and filtering |
-| `get_flow_by_id` | Get complete flow details |
-| `search_flows` | Search flows by regex pattern |
-| `get_flow_request` | Get request details |
-| `get_flow_response` | Get response details |
-| `mark_flow` | Mark a flow (same behavior as UI mark action) |
-| `unmark_flow` | Remove mark from a flow |
-| `focus_flow` | Move UI focus to a visible flow by ID |
-| `focus_flow_index` | Move UI focus by visible list index |
-| `clear_flows` | Clear all captured flows (and UI view when sync includes `clear`) |
+| `get_flows` | List captured flows, newest first, with pagination and filters |
+| `get_flow_by_id` | Get everything about one flow |
+| `search_flows` | Search URLs, headers and, if asked, bodies with a regex |
+| `get_flow_request` | Get a request, or a part of a long request body |
+| `get_flow_response` | Get a response, or a part of a long response body |
+| `get_flow_messages` | Read the messages of a WebSocket, TCP or UDP flow |
+| `mark_flow` | Mark a flow, as in mitmproxy's UI |
+| `unmark_flow` | Remove the mark |
+| `focus_flow` | Move the focus in the `mitmproxy` console to a flow |
+| `focus_flow_index` | Move the focus to a position in the list |
+| `clear_flows` | Clear all flows that are over. Paused ones and those in progress stay |
 | `get_flow_count` | Count captured flows |
-| `export_flows` | Export flows to HAR format |
+| `export_flows` | Export flows to HAR. Large exports are saved to a file |
 
 ### Replay tools (4)
 
 | Tool | Description |
 |------|-------------|
-| `replay_request` | Replay a captured request as-is |
-| `send_request` | Send a new HTTP request |
-| `modify_and_send` | Modify a captured request and send it |
-| `duplicate_flow` | Clone a flow for comparison |
+| `replay_request` | Send a captured request again. The new response replaces the captured one |
+| `send_request` | Send a new request |
+| `modify_and_send` | Send a copy of a captured request with changes |
+| `duplicate_flow` | Copy a flow without sending it |
 
-Replay tool flows are reflected to mitmproxy's flow list when `mcp_view_sync_actions` includes `replay` (default `all`). `replay_request` replays the original flow in-place when replay sync is enabled; otherwise it creates a detached replay flow.
+Requests go through mitmproxy itself, so its options, your other scripts, client certificates and upstream proxies apply to them.
 
 ### Intercept tools (5)
 
 | Tool | Description |
 |------|-------------|
-| `set_intercept_filter` | Set filter expression (e.g. `~u example.com`) |
-| `get_intercepted_flows` | List currently intercepted flows |
-| `resume_flow` | Resume a single intercepted flow |
-| `resume_all` | Resume all intercepted flows |
-| `drop_flow` | Drop an intercepted flow |
+| `set_intercept_filter` | Pause traffic that matches a [filter](https://docs.mitmproxy.org/stable/concepts/filters/), such as `~q & ~u example.com` |
+| `get_intercepted_flows` | List paused flows |
+| `resume_flow` | Let a paused flow continue, with changes if needed |
+| `resume_all` | Let all paused flows continue |
+| `drop_flow` | Drop a paused flow |
 
 ### Config tools (3)
 
 | Tool | Description |
 |------|-------------|
-| `get_options` | Get current mitmproxy options |
-| `set_option` | Set a mitmproxy option (dangerous ones are blocked) |
-| `get_status` | Get proxy status and version info |
+| `get_options` | Read mitmproxy options. Passwords are hidden |
+| `set_option` | Change an option. Only harmless ones are allowed, see [Security](#security) |
+| `get_status` | Version, listen addresses, number of flows, and more |
+
+### Instance tools (2)
+
+These come from `mitmproxy-mcp connect`, so clients that connect by URL don't have them.
+
+| Tool | Description |
+|------|-------------|
+| `list_instances` | List the running mitmproxies |
+| `select_instance` | Choose which one the other tools use |
 
 ## Options
 
-Pass via `--set` flag or set in `~/.mitmproxy/config.yaml`:
+Set these in `~/.mitmproxy/config.yaml`, or with `--set` on the command line, such as `--set mcp_port=9100`. If an option is in both, the file counts.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `mcp_transport` | `stdio` | Transport: `stdio`, `sse`, or `tcp` |
-| `mcp_port` | `9011` | Port for SSE/TCP transport |
-| `mcp_max_flows` | `1000` | Max flows to keep in memory (oldest evicted first) |
-| `mcp_redact` | `false` | Redact sensitive data (tokens, keys, passwords) before sending to AI |
-| `mcp_redact_patterns` | _(empty)_ | Additional redaction patterns as JSON array (requires `mcp_redact: true`) |
-| `mcp_view_sync_actions` | `all` | Which MCP actions sync to mitmproxy view: `all`, `none`, `replay`, `clear`, or `replay,clear` |
+| `mcp_transport` | `http` | `http`, or `stdio` when an MCP client starts mitmdump. `sse` is the old name for `http` |
+| `mcp_port` | `9011` | Port of the MCP server. If it is taken, the next free port is used |
+| `mcp_max_flows` | `1000` | How many flows `mitmdump` keeps for the tools (oldest are dropped first). `mitmproxy` and `mitmweb` keep all |
+| `mcp_redact` | `false` | Hide credentials from the agent, see [Privacy](#privacy) |
+| `mcp_redact_patterns` | _(empty)_ | More to hide, as a JSON array of regular expressions (requires `mcp_redact: true`) |
+| `mcp_view_sync_actions` | `all` | Which actions of the agent change mitmproxy's flow list: `all`, `none`, `replay`, `clear`, or `replay,clear` |
+| `mcp_settable_options` | _(empty)_ | A list of more mitmproxy options that the agent may change, such as `map_remote` |
 
-Example:
-
-```bash
-mitmdump -s addon.py --set mcp_transport=sse --set mcp_port=9011 --set mcp_max_flows=5000
-```
+Without `replay` in `mcp_view_sync_actions`, requests that the agent sends don't appear in mitmproxy's flow list, and `replay_request` keeps the original flow as it was. Without `clear`, `clear_flows` clears the flows for the agent only.
 
 ## Privacy
 
-By default, redaction is off -- you see the raw traffic as-is. To enable it, set `mcp_redact` to `true` in your config or via flags:
+What the agent reads is sent to its model, which usually runs on somebody else's servers. By default that is the traffic as it was captured, with all cookies, tokens and passwords in it. To hide those:
 
 ```yaml
 # ~/.mitmproxy/config.yaml
 mcp_redact: true
 ```
 
+This replaces the values of these with `[REDACTED]`, in URLs, headers, bodies, WebSocket messages and HAR exports:
+
+- `Authorization` and `Cookie` headers
+- Anything whose name says that it is a secret, such as `password`, `api_key`, `access_token` or `X-CSRF-Token`
+- Bearer tokens, JWTs, private keys, and the tokens of well-known services such as GitHub, Stripe and OpenAI, whatever they are called
+
+The agent can still use what it can't see: replayed requests are sent with the real values. It just can't edit a URL or a body that has a hidden value in it, because it would have to write all of it.
+
+Redaction only covers credentials. It doesn't hide personal data like names, email addresses or messages, and it can't recognize a secret that is called `x` and looks like any other text. You can add patterns for those. When a pattern matches a name, the value is hidden too:
+
+```yaml
+mcp_redact_patterns: '["internal_id", "[\\w.]+@example\\.com"]'
+```
+
+mitmproxy-mcp itself keeps flows in memory only. HAR exports go to your temporary folder if they are large.
+
+## Security
+
+- The MCP server only accepts connections from your own machine. It refuses requests that come from websites or through the proxy. It has no password, so other programs and users on your machine can use it.
+- Captured traffic can contain text that is written to trick an agent into doing something. That is why the agent can only change options that don't run code, touch files, redirect traffic or weaken a protection. `mcp_settable_options` adds to that list, so be careful with it.
+- The agent can send requests to any address that your machine can reach. If your client can ask before it uses a tool, keep that on for `send_request`, `modify_and_send`, `replay_request` and `resume_flow`. Tools that only read are marked as such, so clients can allow those without asking.
+
+## Troubleshooting
+
+**The agent says that mitmproxy is not running.** Run `mitmproxy-mcp status`. If your mitmproxy isn't listed, it runs without the addon, or you have updated the addon since you started it. Restart it. If that doesn't help, check the path in `config.yaml`, and note that `-s` on the command line replaces the `scripts` in there.
+
+**`mitmproxy-mcp can't start: No module named ...`** You are running a mitmproxy from another Python environment, such as Homebrew's. `which mitmproxy` shows which one. See [Installation](#installation).
+
+**`An addon called 'mcpaddon' already exists`, or `Duplicate script`.** `scripts` in `config.yaml` lists the script twice, for example from a clone and from the installed package. Keep one of them.
+
+**`No such script`.** The script has moved. Its path contains the Python version, so it changes when you install the addon again with another Python. `mitmproxy-mcp addon-path` prints the current one.
+
+**The client can't find `mitmproxy-mcp`.** Apps that you don't start from a terminal often have a different `PATH`. Use the full path, which `which mitmproxy-mcp` prints.
+
+**`Executables already exist` when installing with uv.** Remove the mitmproxy that is in the way first: `uv tool uninstall mitmproxy`, or delete the files that `mitmproxy-mcp install-shims` made.
+
+**`The MCP server can't be used through the proxy`.** Your client connects by URL, and its `HTTP_PROXY` setting points to mitmproxy. Set `NO_PROXY=127.0.0.1,localhost`, or use `mitmproxy-mcp connect`, which ignores proxy settings.
+
+## Agent Skill (optional)
+
+This repo also ships a skill definition in `SKILL.md` for the `npx skills` ecosystem. It tells coding agents how to use these tools well:
+
 ```bash
-# or via flags
-mitmdump -s addon.py --set mcp_redact=true
+npx skills add moha-abdi/mitmproxy-mcp
 ```
 
-When enabled, the following are automatically redacted before reaching the AI:
-
-- Bearer tokens, Basic auth credentials
-- API keys (header and query parameter)
-- Passwords, secrets
-- JWTs
-- Session IDs, auth tokens, session cookies
-
-Request and response bodies are truncated to 10KB to prevent context overflow.
-
-You can also add custom redaction patterns:
+## Upgrading
 
 ```bash
-mitmdump -s addon.py --set mcp_redact=true --set mcp_redact_patterns='["internal_secret", "x-custom-key"]'
+uv tool upgrade mitmproxy-mcp                  # if you installed it with uv
+pipx upgrade --include-injected mitmproxy      # if you installed it with pipx
 ```
 
-## Project structure
+Then restart mitmproxy and your AI client.
 
-```
-mitmproxy-mcp/
-  addon.py              thin wrapper for mitmproxy script loading
-  mitmproxy_mcp/        main package
-    __init__.py
-    addon.py            mitmproxy addon with MCP server
-    models.py           pydantic models for flow serialization
-    storage.py          thread-safe in-memory flow storage
-    privacy.py          redaction engine
-    transport.py        stdio, sse, tcp transport layer
-    tools/
-      flows.py          flow query tools
-      replay.py         replay and modification tools
-      intercept.py      interception control tools
-      config.py         proxy configuration tools
-  tests/                test suite
-```
+[CHANGELOG.md](CHANGELOG.md) lists what changed, and what to do when you come from 0.1.
 
 ## Development
 
 ```bash
-# install in editable mode (required for imports to work)
+git clone https://github.com/moha-abdi/mitmproxy-mcp.git
+cd mitmproxy-mcp
+uv venv --python 3.13
+source .venv/bin/activate
 uv pip install -e ".[dev]"
 
-# run tests
-pytest tests/ -v
-
-# run a specific test file
-pytest tests/test_flow_tools.py -v
-
-# with coverage
-pytest tests/ --cov=mitmproxy_mcp --cov-report=html
-
-# lint
-ruff check .
-
-# type check
-mypy
+pytest          # tests
+ruff check .    # lint
+mypy            # types
 ```
+
+`mitmproxy -s addon.py` loads the addon from the clone. To use the clone as your normal mitmproxy, run `mitmproxy-mcp install-shims`. It puts commands in `~/.local/bin` that run this environment's `mitmproxy`, `mitmweb`, `mitmdump` and `mitmproxy-mcp`.
+
+[AGENTS.md](AGENTS.md) explains how the code is organized.
 
 ## License
 

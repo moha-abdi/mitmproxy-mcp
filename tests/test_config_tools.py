@@ -1,335 +1,181 @@
-import json
-from unittest.mock import Mock, patch
+"""Reading and changing options. Traffic can talk a model into trying anything."""
+
+import asyncio
+from typing import Any
 
 import pytest
-from mitmproxy.test import tflow
+from mitmproxy import version
 
-from mitmproxy_mcp.storage import FlowStorage, set_storage
-from mitmproxy_mcp.tools.config import (
-    CONFIG_TOOLS,
-    handle_config_tool,
+from .conftest import StartProxy
+from .support import Origin, Proxy, free_port, never, until
+
+
+async def test_status(proxy: Proxy, origin: Origin) -> None:
+    await proxy.fetch(origin.url())
+    await proxy.call("set_intercept_filter", filter="~q")
+    client = asyncio.create_task(proxy.fetch(origin.url()))
+    await proxy.paused()
+
+    status = await proxy.call("get_status")
+
+    address = proxy.address.removeprefix("http://")
+    assert status == {
+        "version": version.VERSION,
+        "program": "mitmdump" if proxy.is_mitmdump else "mitmweb",
+        "listen_address": address,
+        "mode": ["regular"],
+        "servers": [{"mode": "regular", "listen": [address]}],
+        "flow_count": 2,
+        "paused_flow_count": 1,
+        "intercept_filter": "~q",
+        "intercept_active": True,
+        "anticache": False,
+        "anticomp": False,
+        "redaction": False,
+    }
+    await proxy.call("resume_all")
+    await client
+
+
+async def test_status_of_several_servers(proxy: Proxy) -> None:
+    addresses = sorted(f"127.0.0.1:{free_port()}" for _ in range(2))
+    modes = [f"regular@{addresses[0]}", f"socks5@{addresses[1]}"]
+    proxy.set(mode=modes)
+    servers = proxy.master.addons.get("proxyserver")
+    await until(lambda: len(servers.listen_addrs()) == 2)
+    status = await proxy.call("get_status")
+    assert status["servers"] == [
+        {"mode": mode, "listen": [address]}
+        for mode, address in zip(modes, addresses, strict=True)
+    ]
+    assert status["listen_address"] == ", ".join(addresses)
+
+
+async def test_get_options(proxy: Proxy) -> None:
+    result = await proxy.call("get_options")
+    assert result["mode"] == ["regular"]
+    assert result["listen_host"] == "127.0.0.1"
+    assert result["mcp_redact"] is False
+    assert "unknown_options" not in result
+
+    result = await proxy.call("get_options", keys=["anticache", "nonsense"])
+    assert result == {"anticache": False, "unknown_options": ["nonsense"]}
+
+
+async def test_passwords_are_hidden(proxy: Proxy) -> None:
+    proxy.set(
+        proxyauth="user:hunter2",
+        upstream_auth="user:hunter2",
+        modify_headers=["/~q/X-Token/hunter2"],
+    )
+    keys = ["proxyauth", "upstream_auth", "cert_passphrase", "modify_headers"]
+    result = await proxy.call("get_options", keys=keys)
+    assert result == {
+        "proxyauth": "[REDACTED]",
+        "upstream_auth": "[REDACTED]",
+        "cert_passphrase": None,
+        "modify_headers": ["/~q/X-Token/hunter2"],
+    }
+    proxy.set(mcp_redact=True)
+    text, _ = await proxy.raw_call("get_options", keys=keys)
+    assert "hunter2" not in text
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("anticache", True, True),
+        ("anticache", "true", True),
+        ("content_view_lines_cutoff", 5, 5),
+        ("content_view_lines_cutoff", "5", 5),
+        ("connection_strategy", "lazy", "lazy"),
+        ("stream_large_bodies", "3m", "3m"),
+        ("stream_large_bodies", None, None),
+        ("intercept", "~u /a", "~u /a"),
+    ],
 )
-
-
-class TestConfigToolDefinitions:
-    def test_all_tools_defined(self):
-        tool_names = {t.name for t in CONFIG_TOOLS}
-        expected = {
-            "get_options",
-            "set_option",
-            "get_status",
-        }
-        assert tool_names == expected
-
-    def test_tools_have_descriptions(self):
-        for tool in CONFIG_TOOLS:
-            assert tool.description, f"{tool.name} missing description"
-            assert tool.inputSchema, f"{tool.name} missing input schema"
-
-    def test_get_options_schema(self):
-        tool = next(t for t in CONFIG_TOOLS if t.name == "get_options")
-        assert "keys" in tool.inputSchema["properties"]
-        assert tool.inputSchema["properties"]["keys"]["type"] == "array"
-
-    def test_set_option_schema(self):
-        tool = next(t for t in CONFIG_TOOLS if t.name == "set_option")
-        assert "key" in tool.inputSchema["properties"]
-        assert "value" in tool.inputSchema["properties"]
-        assert "key" in tool.inputSchema["required"]
-        assert "value" in tool.inputSchema["required"]
-
-    def test_get_status_schema(self):
-        tool = next(t for t in CONFIG_TOOLS if t.name == "get_status")
-        assert tool.inputSchema["properties"] == {}
-
-
-class TestGetOptions:
-    storage: FlowStorage = FlowStorage(max_flows=100)
-
-    def setup_method(self):
-        self.storage = FlowStorage(max_flows=100)
-        set_storage(self.storage)
-
-    @pytest.mark.asyncio
-    async def test_get_default_curated_options(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.listen_host = "127.0.0.1"
-            mock_ctx.options.listen_port = 8080
-            mock_ctx.options.mode = "regular"
-            mock_ctx.options.intercept = None
-            mock_ctx.options.flow_detail = 2
-            mock_ctx.options.ssl_insecure = False
-            mock_ctx.options.anticache = False
-            mock_ctx.options.anticomp = False
-            mock_ctx.options.showhost = False
-            mock_ctx.options.mcp_view_sync_actions = "all"
-
-            result = await handle_config_tool("get_options", {})
-            data = json.loads(result[0].text)
-
-            assert "listen_host" in data
-            assert data["listen_host"] == "127.0.0.1"
-            assert data["listen_port"] == 8080
-            assert data["mode"] == "regular"
-            assert data["mcp_view_sync_actions"] == "all"
-
-    @pytest.mark.asyncio
-    async def test_get_specific_keys(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.listen_host = "127.0.0.1"
-            mock_ctx.options.listen_port = 8080
-            mock_ctx.options.anticache = True
-
-            result = await handle_config_tool(
-                "get_options", {"keys": ["listen_host", "anticache"]}
-            )
-            data = json.loads(result[0].text)
-
-            assert "listen_host" in data
-            assert "anticache" in data
-            assert data["listen_host"] == "127.0.0.1"
-            assert data["anticache"] is True
-            assert "listen_port" not in data
-
-    @pytest.mark.asyncio
-    async def test_get_nonexistent_key(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.listen_host = "127.0.0.1"
-            mock_ctx.options.nonexistent_option = None
-
-            result = await handle_config_tool(
-                "get_options", {"keys": ["listen_host", "nonexistent_option"]}
-            )
-            data = json.loads(result[0].text)
-
-            assert data["listen_host"] == "127.0.0.1"
-            assert data["nonexistent_option"] is None
-
-    @pytest.mark.asyncio
-    async def test_get_empty_keys_list(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.listen_host = "127.0.0.1"
-            mock_ctx.options.listen_port = 8080
-            mock_ctx.options.mode = "regular"
-            mock_ctx.options.intercept = None
-            mock_ctx.options.flow_detail = 2
-            mock_ctx.options.ssl_insecure = False
-            mock_ctx.options.anticache = False
-            mock_ctx.options.anticomp = False
-            mock_ctx.options.showhost = False
-            mock_ctx.options.mcp_view_sync_actions = "none"
-
-            result = await handle_config_tool("get_options", {"keys": []})
-            data = json.loads(result[0].text)
-
-            assert isinstance(data, dict)
-            assert len(data) == 0
-
-
-class TestSetOption:
-    storage: FlowStorage = FlowStorage(max_flows=100)
-
-    def setup_method(self):
-        self.storage = FlowStorage(max_flows=100)
-        set_storage(self.storage)
-
-    @pytest.mark.asyncio
-    async def test_set_valid_option(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.anticache = False
-            mock_ctx.options.update = Mock()
-
-            result = await handle_config_tool(
-                "set_option", {"key": "anticache", "value": True}
-            )
-            data = json.loads(result[0].text)
-
-            assert data["status"] == "success"
-            assert data["key"] == "anticache"
-            assert data["value"] is True
-            mock_ctx.options.update.assert_called_once_with(anticache=True)
-
-    @pytest.mark.asyncio
-    async def test_set_blocked_option_listen_host(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.listen_host = "127.0.0.1"
-
-            result = await handle_config_tool(
-                "set_option", {"key": "listen_host", "value": "0.0.0.0"}
-            )
-            data = json.loads(result[0].text)
-
-            assert "error" in data
-            assert "blocked" in data["error"].lower()
-            assert "listen_host" in data["blocked_options"]
-
-    @pytest.mark.asyncio
-    async def test_set_blocked_option_listen_port(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.listen_port = 8080
-
-            result = await handle_config_tool(
-                "set_option", {"key": "listen_port", "value": 9090}
-            )
-            data = json.loads(result[0].text)
-
-            assert "error" in data
-            assert "blocked" in data["error"].lower()
-
-    @pytest.mark.asyncio
-    async def test_set_blocked_option_mode(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.mode = "regular"
-
-            result = await handle_config_tool(
-                "set_option", {"key": "mode", "value": "transparent"}
-            )
-            data = json.loads(result[0].text)
-
-            assert "error" in data
-            assert "blocked" in data["error"].lower()
-
-    @pytest.mark.asyncio
-    async def test_set_blocked_option_ssl_insecure(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.ssl_insecure = False
-
-            result = await handle_config_tool(
-                "set_option", {"key": "ssl_insecure", "value": True}
-            )
-            data = json.loads(result[0].text)
-
-            assert "error" in data
-            assert "blocked" in data["error"].lower()
-
-    @pytest.mark.asyncio
-    async def test_set_nonexistent_option(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_options = Mock()
-            mock_options.anticache = False
-
-            mock_ctx.options = mock_options
-
-            def hasattr_side_effect(obj, name):
-                if obj is mock_ctx.options and name == "nonexistent_option":
-                    return False
-                return hasattr(type(obj), name)
-
-            with patch("builtins.hasattr", side_effect=hasattr_side_effect):
-                result = await handle_config_tool(
-                    "set_option", {"key": "nonexistent_option", "value": True}
-                )
-                data = json.loads(result[0].text)
-
-                assert "error" in data
-                assert "does not exist" in data["error"]
-
-    @pytest.mark.asyncio
-    async def test_set_option_missing_key(self):
-        result = await handle_config_tool("set_option", {"value": True})
-        data = json.loads(result[0].text)
-
-        assert "error" in data
-        assert "key is required" in data["error"]
-
-    @pytest.mark.asyncio
-    async def test_set_option_update_exception(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            mock_ctx.options.anticache = False
-            mock_ctx.options.update = Mock(side_effect=ValueError("Invalid value"))
-
-            result = await handle_config_tool(
-                "set_option", {"key": "anticache", "value": "invalid"}
-            )
-            data = json.loads(result[0].text)
-
-            assert "error" in data
-            assert "Failed to set option" in data["error"]
-
-
-class TestGetStatus:
-    storage: FlowStorage = FlowStorage(max_flows=100)
-
-    def setup_method(self):
-        self.storage = FlowStorage(max_flows=100)
-        set_storage(self.storage)
-
-    @pytest.mark.asyncio
-    async def test_get_status_basic(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            with patch("mitmproxy_mcp.tools.config.version") as mock_version:
-                mock_version.VERSION = "10.0.0"
-                mock_ctx.options.listen_host = "127.0.0.1"
-                mock_ctx.options.listen_port = 8080
-                mock_ctx.options.mode = "regular"
-                mock_ctx.options.intercept = None
-                mock_ctx.options.anticache = False
-                mock_ctx.options.anticomp = False
-
-                result = await handle_config_tool("get_status", {})
-                data = json.loads(result[0].text)
-
-                assert data["version"] == "10.0.0"
-                assert data["listen_address"] == "127.0.0.1:8080"
-                assert data["mode"] == "regular"
-                assert data["flow_count"] == 0
-
-    @pytest.mark.asyncio
-    async def test_get_status_with_flows(self):
-        flow = tflow.tflow(resp=True)
-        self.storage.add(flow)
-
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            with patch("mitmproxy_mcp.tools.config.version") as mock_version:
-                mock_version.VERSION = "10.0.0"
-                mock_ctx.options.listen_host = "127.0.0.1"
-                mock_ctx.options.listen_port = 8080
-                mock_ctx.options.mode = "regular"
-                mock_ctx.options.intercept = "~u api"
-                mock_ctx.options.anticache = True
-                mock_ctx.options.anticomp = True
-
-                result = await handle_config_tool("get_status", {})
-                data = json.loads(result[0].text)
-
-                assert data["flow_count"] == 1
-                assert data["intercept_filter"] == "~u api"
-                assert data["anticache"] is True
-                assert data["anticomp"] is True
-
-    @pytest.mark.asyncio
-    async def test_get_status_includes_all_fields(self):
-        with patch("mitmproxy_mcp.tools.config.ctx") as mock_ctx:
-            with patch("mitmproxy_mcp.tools.config.version") as mock_version:
-                mock_version.VERSION = "10.0.0"
-                mock_ctx.options.listen_host = "127.0.0.1"
-                mock_ctx.options.listen_port = 8080
-                mock_ctx.options.mode = "regular"
-                mock_ctx.options.intercept = None
-                mock_ctx.options.anticache = False
-                mock_ctx.options.anticomp = False
-
-                result = await handle_config_tool("get_status", {})
-                data = json.loads(result[0].text)
-
-                required_fields = [
-                    "version",
-                    "listen_address",
-                    "mode",
-                    "flow_count",
-                    "intercept_filter",
-                    "anticache",
-                    "anticomp",
-                ]
-                for field in required_fields:
-                    assert field in data, f"Missing field: {field}"
-
-
-class TestUnknownTool:
-    @pytest.mark.asyncio
-    async def test_unknown_tool_name(self):
-        result = await handle_config_tool("unknown_tool", {})
-        data = json.loads(result[0].text)
-
-        assert "error" in data
-        assert "Unknown tool" in data["error"]
+async def test_set_option(proxy: Proxy, key: str, value: Any, expected: Any) -> None:
+    result = await proxy.call("set_option", key=key, value=value)
+    assert (result["status"], result["value"]) == ("success", expected)
+    assert getattr(proxy.master.options, key) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "problem"),
+    [
+        ("anticache", "perhaps", "Failed to set option"),
+        ("anticache", 5, "Failed to set option"),
+        ("anticache", None, "Failed to set option"),
+        ("content_view_lines_cutoff", "many", "Failed to set option"),
+        ("connection_strategy", "quick", "has to be one of eager, lazy"),
+        ("intercept", "~nope (", "Failed to set option"),
+        ("intercept", "~q and ~s", "Invalid filter syntax"),
+        ("flow_detail", 3, "does not exist in"),
+        ("nonsense", 1, "does not exist in"),
+    ],
+)
+async def test_invalid_values(proxy: Proxy, key: str, value: Any, problem: str) -> None:
+    before = getattr(proxy.master.options, key, None)
+    result = await proxy.refused("set_option", key=key, value=value)
+    assert problem in result["error"]
+    assert getattr(proxy.master.options, key, None) == before
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        # Runs code
+        ("scripts", ["/tmp/x.py"]),
+        # Read or write files
+        ("save_stream_file", "/tmp/x"),
+        ("map_local", ["|a|/etc"]),
+        ("modify_body", ["/~q/a/@/etc/passwd"]),
+        ("rfile", "/tmp/x"),
+        ("client_certs", "/tmp"),
+        ("confdir", "/tmp"),
+        # Redirect traffic, or expose the proxy
+        ("map_remote", ["|a|b"]),
+        ("mode", ["regular@0.0.0.0:1"]),
+        ("listen_host", "0.0.0.0"),
+        ("block_global", False),
+        ("proxyauth", "a:b"),
+        # Weaken protections
+        ("ssl_insecure", True),
+        ("mcp_redact", False),
+        ("mcp_redact_patterns", "[]"),
+        ("mcp_settable_options", ["scripts"]),
+        ("mcp_max_flows", 1),
+        ("mcp_port", 1),
+    ],
+)
+async def test_blocked_options(proxy: Proxy, key: str, value: Any) -> None:
+    before = getattr(proxy.master.options, key, None)
+    result = await proxy.refused("set_option", key=key, value=value)
+    assert "is blocked" in result["error"]
+    assert "anticache" in result["allowed_options"]
+    assert getattr(proxy.master.options, key, None) == before
+
+
+async def test_user_can_allow_more_options(start_proxy: StartProxy) -> None:
+    allowed = ["map_remote", "mcp_redact"]
+    async with start_proxy(mcp_settable_options=allowed, mcp_redact=True) as proxy:
+        await proxy.call("set_option", key="map_remote", value=["|http://a|http://b"])
+        assert proxy.master.options.map_remote == ["|http://a|http://b"]
+        await proxy.call("set_option", key="map_remote", value="|http://c|http://d")
+        assert proxy.master.options.map_remote == ["|http://c|http://d"]
+        # Its own options stay with the user.
+        await proxy.refused("set_option", key="mcp_redact", value=False)
+        assert proxy.master.options.mcp_redact is True
+
+
+async def test_other_options_keep_working(proxy: Proxy, origin: Origin) -> None:
+    """Changing an option at runtime must not disturb what is going on."""
+    origin.answers["/never"] = never
+    client = asyncio.create_task(proxy.fetch(origin.url("/never")))
+    await until(lambda: origin.received)
+    await proxy.fetch(origin.url("/a"))
+    await proxy.call("set_option", key="anticache", value=True)
+    assert len(await proxy.flows()) == 2
+    await proxy.fetch(origin.url("/b"), headers={"If-None-Match": "x"})
+    assert origin.last.header("If-None-Match") == []
+    client.cancel()

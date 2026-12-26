@@ -1,184 +1,141 @@
-from typing import List, Dict, Any
-import json
+"""MCP tools for reading and changing mitmproxy's configuration."""
 
-import mcp.types as types
-from mitmproxy import ctx, version
+from typing import Any
 
+from mitmproxy import ctx, exceptions, version
+from mitmproxy.utils import human
+
+from ..definitions import SETTABLE_OPTIONS
+from ..privacy import REDACTED, get_redaction_engine
+from ..server import ToolError
 from ..storage import get_storage
-
-
-BLOCKED_OPTIONS = {
-    "listen_host",
-    "listen_port",
-    "mode",
-    "server",
-    "ssl_insecure",
-}
+from ..view_sync import program
+from .common import check_filter
 
 CURATED_OPTIONS = [
     "listen_host",
     "listen_port",
     "mode",
     "intercept",
+    "intercept_active",
+    "view_filter",
     "flow_detail",
     "ssl_insecure",
     "anticache",
     "anticomp",
     "showhost",
+    "mcp_redact",
     "mcp_view_sync_actions",
 ]
 
-
-CONFIG_TOOLS: List[types.Tool] = [
-    types.Tool(
-        name="get_options",
-        description="Get current mitmproxy option values. Returns curated set of commonly useful options by default, or specific options if keys are provided.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "keys": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of specific option keys to retrieve. If not provided, returns curated set of common options.",
-                },
-            },
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="set_option",
-        description="Set a mitmproxy option value. Blocks dangerous options like listen_host, listen_port, mode, server, and ssl_insecure.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "key": {
-                    "type": "string",
-                    "description": "Option key to set",
-                },
-                "value": {
-                    "description": "Option value (type depends on the option)",
-                },
-            },
-            "required": ["key", "value"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="get_status",
-        description="Get proxy status information including version, listen address, mode, flow count, and interception settings.",
-        inputSchema={
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    ),
-]
+_FILTERS = {"dumper_filter", "intercept", "view_filter"}
+_CREDENTIALS = {"cert_passphrase", "proxyauth", "upstream_auth", "web_password"}
+# These often add a token to requests, in a form that redaction doesn't recognize.
+_MAY_CONTAIN_CREDENTIALS = {"map_remote", "modify_body", "modify_headers"}
 
 
-async def handle_config_tool(
-    name: str, arguments: Dict[str, Any]
-) -> List[types.TextContent]:
+def proxy_servers() -> list[dict[str, Any]]:
+    """The proxy servers mitmproxy runs, with the addresses they really use."""
+    proxyserver = ctx.master.addons.get("proxyserver")
+    if proxyserver is None:
+        return []
+    return [
+        {
+            "mode": server.mode.full_spec,
+            "listen": sorted({human.format_address(a) for a in server.listen_addrs}),
+        }
+        for server in proxyserver.servers
+    ]
+
+
+def _get_options(keys: list[str]) -> dict[str, Any]:
+    hidden = set(_CREDENTIALS)
+    if get_redaction_engine() is not None:
+        hidden |= _MAY_CONTAIN_CREDENTIALS
+
+    result: dict[str, Any] = {}
+    for key in keys:
+        if key in ctx.options:
+            value = getattr(ctx.options, key)
+            result[key] = REDACTED if value and key in hidden else value
+    return result
+
+
+def _set_option(key: str, value: Any) -> dict[str, Any]:
+    option = dict(ctx.options.items()).get(key)
+    if option is None:
+        raise ToolError(f"Option '{key}' does not exist in {program()}")
+    allowed = SETTABLE_OPTIONS | set(ctx.options.mcp_settable_options)
+    if key.startswith("mcp_") or key not in allowed:
+        raise ToolError(
+            f"Option '{key}' is blocked and cannot be modified by tools. The user can "
+            "change it in mitmproxy, or allow it with the mcp_settable_options option.",
+            allowed_options=sorted(name for name in allowed if name in ctx.options),
+        )
+    if option.choices and value not in option.choices:
+        # mitmproxy itself accepts anything here.
+        raise ToolError(
+            f"Failed to set option: {key} has to be one of {', '.join(option.choices)}"
+        )
+
+    note = None
+    if key in _FILTERS and isinstance(value, str):
+        note = check_filter(value)
+
+    try:
+        if isinstance(value, str):
+            # Also understands "true" and "5", which models often send.
+            ctx.options.set(f"{key}={value}")
+        else:
+            ctx.options.update(**{key: value})
+    except (exceptions.OptionsError, TypeError) as e:
+        raise ToolError(f"Failed to set option: {e}") from None
+    result = {
+        "status": "success",
+        "key": key,
+        "value": getattr(ctx.options, key),
+        "message": f"Option '{key}' set successfully",
+    }
+    if note:
+        result["note"] = note
+    return result
+
+
+def _get_status() -> dict[str, Any]:
+    storage = get_storage()
+    servers = proxy_servers()
+    addresses = sorted({address for server in servers for address in server["listen"]})
+    return {
+        "version": version.VERSION,
+        "program": program(),
+        "listen_address": ", ".join(addresses) or None,
+        "mode": ctx.options.mode,
+        "servers": servers,
+        "flow_count": storage.count(),
+        "paused_flow_count": len(storage.paused()),
+        "intercept_filter": ctx.options.intercept,
+        "intercept_active": ctx.options.intercept_active,
+        "anticache": ctx.options.anticache,
+        "anticomp": ctx.options.anticomp,
+        "redaction": get_redaction_engine() is not None,
+    }
+
+
+async def handle_config_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Run a config tool. The arguments have been checked against its schema."""
     if name == "get_options":
         keys = arguments.get("keys")
-
-        if keys is not None:
-            result = {}
-            for key in keys:
-                try:
-                    value = getattr(ctx.options, key, None)
-                    result[key] = value
-                except (AttributeError, TypeError):
-                    result[key] = None
-        else:
-            result = {}
-            for key in CURATED_OPTIONS:
-                try:
-                    value = getattr(ctx.options, key, None)
-                    result[key] = value
-                except (AttributeError, TypeError):
-                    result[key] = None
-
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        if keys is None:
+            return _get_options(CURATED_OPTIONS)
+        result = _get_options(keys)
+        if unknown := [key for key in keys if key not in result]:
+            result["unknown_options"] = unknown
+        return result
 
     elif name == "set_option":
-        key = arguments.get("key")
-        value = arguments.get("value")
-
-        if not key:
-            return [types.TextContent(type="text", text='{"error": "key is required"}')]
-
-        if key in BLOCKED_OPTIONS:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=json.dumps(
-                        {
-                            "error": f"Option '{key}' is blocked and cannot be modified",
-                            "blocked_options": list(BLOCKED_OPTIONS),
-                        },
-                        indent=2,
-                    ),
-                )
-            ]
-
-        if not hasattr(ctx.options, key):
-            return [
-                types.TextContent(
-                    type="text",
-                    text=json.dumps(
-                        {
-                            "error": f"Option '{key}' does not exist",
-                        },
-                        indent=2,
-                    ),
-                )
-            ]
-
-        try:
-            ctx.options.update(**{key: value})
-            return [
-                types.TextContent(
-                    type="text",
-                    text=json.dumps(
-                        {
-                            "status": "success",
-                            "key": key,
-                            "value": value,
-                            "message": f"Option '{key}' set successfully",
-                        },
-                        indent=2,
-                    ),
-                )
-            ]
-        except Exception as e:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=json.dumps(
-                        {
-                            "error": f"Failed to set option: {str(e)}",
-                        },
-                        indent=2,
-                    ),
-                )
-            ]
+        return _set_option(arguments["key"], arguments["value"])
 
     elif name == "get_status":
-        storage = get_storage()
+        return _get_status()
 
-        result = {
-            "version": version.VERSION,
-            "listen_address": f"{ctx.options.listen_host}:{ctx.options.listen_port}",
-            "mode": ctx.options.mode,
-            "flow_count": len(storage._flows),
-            "intercept_filter": getattr(ctx.options, "intercept", None),
-            "anticache": ctx.options.anticache,
-            "anticomp": ctx.options.anticomp,
-        }
-
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-
-    else:
-        return [
-            types.TextContent(type="text", text=f'{{"error": "Unknown tool: {name}"}}')
-        ]
+    raise ToolError(f"Unknown tool: {name}")

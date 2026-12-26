@@ -1,325 +1,254 @@
 """MCP tools for controlling mitmproxy request/response interception."""
 
-from typing import List, Dict, Any, Optional
-import json
-from datetime import datetime
+import asyncio
+from typing import Any
 
-import mcp.types as types
-from mitmproxy import ctx
-from mitmproxy import flowfilter
+from mitmproxy import ctx, dns, exceptions, flowfilter, http, tcp, udp
+from mitmproxy.connection import ConnectionState
+from mitmproxy.flow import Flow
 
+from ..edit import edit_request, edit_response, encode_body, missing_headers
+from ..serialize import is_paused, summarize
+from ..server import ToolError
 from ..storage import get_storage
+from ..view_sync import notify_updated
+from .common import check_filter, find_flow
+
+# Which arguments of resume_flow make sense, by where the flow is paused.
+_EDITS = {
+    "request": {"method", "url", "headers", "remove_headers", "body"},
+    "response": {"status_code", "headers", "remove_headers", "body"},
+    "message": {"body"},
+}
 
 
-_intercept_filter: Optional[str] = None
-_parsed_filter: Optional[flowfilter.TFilter] = None
+def _paused_message(flow: Flow) -> Any:
+    """The WebSocket, TCP or UDP message that is paused. None for other flows."""
+    source: Any = flow.websocket if isinstance(flow, http.HTTPFlow) else flow
+    messages = getattr(source, "messages", None)
+    return messages[-1] if messages else None
 
 
-def _sync_mitmproxy_intercept_option(filter_str: str) -> bool:
-    options = getattr(ctx, "options", None)
-    if options is None:
+def _paused_at(flow: Flow) -> str:
+    if _paused_message(flow) is not None:
+        return "message"
+    if isinstance(flow, (http.HTTPFlow, dns.DNSFlow)) and flow.response is not None:
+        return "response"
+    return "request"
+
+
+def _already_sent(flow: Flow) -> bool:
+    """If mitmproxy streams what is paused, and so has passed it on as it arrived."""
+    if not isinstance(flow, http.HTTPFlow) or _paused_message(flow) is not None:
         return False
+    paused = flow.response or flow.request
+    # Without a body there is nothing to stream, and mitmproxy waits as usual.
+    return bool(paused.stream) and paused.raw_content != b""
 
-    option_value = filter_str or None
 
-    try:
-        update = getattr(options, "update", None)
-        if callable(update):
-            update(intercept=option_value)
-        else:
-            setattr(options, "intercept", option_value)
-            if hasattr(options, "intercept_active"):
-                setattr(options, "intercept_active", bool(filter_str))
-    except Exception:
+def _receiver_is_gone(flow: Flow) -> bool:
+    """If the paused message can't be delivered any more."""
+    message = _paused_message(flow)
+    if message is None:
         return False
-
-    return True
-
-
-def get_intercept_filter() -> Optional[str]:
-    """Get the current intercept filter string."""
-    options = getattr(ctx, "options", None)
-    if options is not None:
-        option_filter = getattr(options, "intercept", None)
-        if option_filter is None or isinstance(option_filter, str):
-            return option_filter
-
-    return _intercept_filter
+    receiver = flow.server_conn if message.from_client else flow.client_conn
+    if isinstance(flow, tcp.TCPFlow):
+        # A client may close its side first and still wait for the answer.
+        return receiver.state is ConnectionState.CLOSED
+    return not receiver.connected
 
 
-def get_parsed_filter() -> Optional[flowfilter.TFilter]:
-    """Get the parsed intercept filter for matching."""
-    global _intercept_filter, _parsed_filter
+def _find_paused(flow_id: str) -> Flow:
+    flow = find_flow(flow_id)
+    if not is_paused(flow):
+        raise ToolError(f"Flow is not intercepted: {flow_id}")
+    return flow
 
-    filter_str = get_intercept_filter() or ""
-    if filter_str == (_intercept_filter or ""):
-        return _parsed_filter
 
-    if not filter_str:
-        _intercept_filter = None
-        _parsed_filter = None
-        return None
-
+def _set_intercept_filter(expression: str) -> dict[str, Any]:
+    note = check_filter(expression)
+    previous = ctx.options.intercept or ""
     try:
-        parsed = flowfilter.parse(filter_str)
-    except ValueError:
-        _intercept_filter = None
-        _parsed_filter = None
-        return None
+        ctx.options.update(intercept=expression or None)
+    except exceptions.OptionsError as e:
+        raise ToolError(f"Invalid filter syntax: {expression} ({e})") from None
 
-    _intercept_filter = filter_str
-    _parsed_filter = parsed
-    return _parsed_filter
-
-
-def set_intercept_filter_internal(filter_str: str) -> Dict[str, Any]:
-    """Set the intercept filter pattern.
-
-    Args:
-        filter_str: mitmproxy filter syntax (e.g., '~u httpbin', '~m POST').
-                   Empty string disables interception.
-
-    Returns:
-        Dict with status, filter, and message.
-    """
-    global _intercept_filter, _parsed_filter
-
-    if not filter_str:
-        _intercept_filter = None
-        _parsed_filter = None
-        result = {
-            "status": "success",
-            "filter": "",
-            "message": "Interception disabled",
-        }
-        if not _sync_mitmproxy_intercept_option(""):
-            result["warning"] = "Failed to sync intercept option to mitmproxy UI"
-        return result
-
-    try:
-        parsed = flowfilter.parse(filter_str)
-    except ValueError:
-        return {
-            "status": "error",
-            "filter": filter_str,
-            "message": f"Invalid filter syntax: {filter_str}",
-        }
-
-    if parsed is None:
-        return {
-            "status": "error",
-            "filter": filter_str,
-            "message": f"Invalid filter syntax: {filter_str}",
-        }
-
-    _intercept_filter = filter_str
-    _parsed_filter = parsed
     result = {
         "status": "success",
-        "filter": filter_str,
-        "message": f"Intercept filter set to: '{filter_str}'",
+        "filter": expression,
+        # mitmproxy says how it understood the filter.
+        "message": f"Pauses: {flowfilter.parse(expression)}"
+        if expression
+        else "Interception disabled",
     }
-    if not _sync_mitmproxy_intercept_option(filter_str):
-        result["warning"] = "Failed to sync intercept option to mitmproxy UI"
+    notes = [note] if note else []
+    if previous and expression and previous != expression:
+        result["previous_filter"] = previous
+        notes.append(
+            "There was another filter before, maybe the user's. When you are done, "
+            "set that again instead of an empty one."
+        )
+    if not expression and (paused := len(get_storage().paused())):
+        notes.append(
+            f"{paused} flows are still paused, and their clients wait. "
+            "Use resume_flow, resume_all or drop_flow."
+        )
+    if notes:
+        result["note"] = " ".join(notes)
     return result
 
 
-INTERCEPT_TOOLS: List[types.Tool] = [
-    types.Tool(
-        name="set_intercept_filter",
-        description="Set mitmproxy intercept filter to pause matching requests. Uses mitmproxy filter syntax (e.g., '~u httpbin' for URL, '~m POST' for method). Empty string disables interception.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "filter": {
-                    "type": "string",
-                    "description": "Intercept filter pattern using mitmproxy filter syntax. Examples: '~u httpbin' (URL contains httpbin), '~m POST' (POST requests), '~u api & ~m GET' (GET requests to URLs with api). Empty string disables interception.",
-                },
-            },
-            "required": ["filter"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="get_intercepted_flows",
-        description="List all currently intercepted flows that are awaiting resume or drop decision",
-        inputSchema={
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="resume_flow",
-        description="Resume a single intercepted flow to continue processing",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "ID of the intercepted flow to resume",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="resume_all",
-        description="Resume all currently intercepted flows",
-        inputSchema={
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    ),
-    types.Tool(
-        name="drop_flow",
-        description="Drop/kill an intercepted flow without forwarding to server. The flow will be terminated with an error.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "flow_id": {
-                    "type": "string",
-                    "description": "ID of the intercepted flow to drop",
-                },
-            },
-            "required": ["flow_id"],
-            "additionalProperties": False,
-        },
-    ),
-]
+def _edit(flow: Flow, arguments: dict[str, Any]) -> None:
+    """Change what is paused. If one of the arguments is wrong, nothing changes."""
+    request = response = content = None
+    if _paused_message(flow) is not None:
+        content = encode_body(arguments)
+    elif isinstance(flow, http.HTTPFlow) and flow.response is not None:
+        response = flow.response.copy()
+        edit_response(response, arguments, flow.request)
+    elif isinstance(flow, http.HTTPFlow):
+        request = flow.request.copy()
+        edit_request(request, arguments)
+
+    flow.backup()  # What the user gets back by reverting the flow in the UI.
+    if content is not None:
+        _paused_message(flow).content = content
+    elif isinstance(flow, http.HTTPFlow):
+        flow.request = request or flow.request
+        flow.response = response or flow.response
 
 
-def _flow_to_intercept_summary(flow: Any) -> Dict[str, Any]:
-    """Convert an intercepted flow to a summary dict."""
-    return {
-        "id": flow.id,
-        "method": flow.request.method,
-        "url": flow.request.url,
-        "status_code": flow.response.status_code if flow.response else None,
-        "timestamp": datetime.fromtimestamp(flow.timestamp_start).isoformat(),
-        "intercepted": flow.intercepted,
+async def _let_go(flows: list[Flow]) -> dict[str, str]:
+    """Resume flows. Returns the IDs of those that got no further, and why."""
+    failed = {
+        flow.id: "The other side has closed the connection."
+        for flow in flows
+        if _receiver_is_gone(flow)
     }
+    # These have arrived already, so it doesn't matter if the connection is closed.
+    delivered = {flow.id for flow in flows if _already_sent(flow)}
+    for flow in flows:
+        flow.resume()
+    notify_updated(*flows)
+
+    # Only now mitmproxy notices that a client is gone, which takes it a moment.
+    for _ in range(10):
+        await asyncio.sleep(0)
+    for flow in flows:
+        if flow.error and flow.id not in delivered:
+            failed[flow.id] = flow.error.msg
+    return failed
 
 
-async def handle_intercept_tool(
-    name: str, arguments: Dict[str, Any]
-) -> List[types.TextContent]:
-    """Handle interception control MCP tool calls.
+async def _resume(flow: Flow, arguments: dict[str, Any]) -> dict[str, Any]:
+    paused_at = _paused_at(flow)
+    edits = arguments.keys() - {"flow_id", "body_encoding"}
+    missing: list[str] = []
+    if edits:
+        impossible = edits - _EDITS[paused_at]
+        if impossible or isinstance(flow, dns.DNSFlow):
+            names = ", ".join(sorted(impossible or edits))
+            raise ToolError(
+                f"Can't change {names}: this {flow.type.upper()} flow is paused at its "
+                f"{paused_at}. It is still paused."
+            )
+        if _already_sent(flow):
+            raise ToolError(
+                f"Can't change this {paused_at}: mitmproxy streams it, so it was sent "
+                "on as it arrived. It is still paused."
+            )
+        if isinstance(flow, http.HTTPFlow):
+            missing = missing_headers(flow.response or flow.request, arguments)
+        _edit(flow, arguments)
 
-    Args:
-        name: Tool name
-        arguments: Tool arguments
+    failed = await _let_go([flow])
+    if failed:
+        raise ToolError(f"Resumed, but it got no further: {failed[flow.id]}")
+    result: dict[str, Any] = {
+        "status": "success",
+        "flow_id": flow.id,
+        "message": "Flow resumed",
+        "paused_at": paused_at,
+    }
+    if edits:
+        result["changed"] = sorted(edits)
+    if missing:
+        result["headers_not_found"] = missing
+    if paused_at == "request" and ctx.options.intercept_active:
+        result["note"] = (
+            "It is paused again at its response if that matches the filter."
+        )
+    return result
 
-    Returns:
-        List of TextContent with JSON result
-    """
-    storage = get_storage()
 
+def _drop(flow: Flow) -> dict[str, Any]:
+    message = _paused_message(flow)
+    already_sent = _already_sent(flow)
+    if message is None:
+        if isinstance(flow, dns.DNSFlow):
+            flow.response = None
+        # Resumed first, because mitmproxy leaves the client of a paused flow waiting
+        # when it is killed. Nothing can run between the two.
+        flow.resume()
+        if flow.killable:
+            flow.kill()
+        text = "Flow dropped/killed"
+        if already_sent:
+            text += ". mitmproxy streams its body, so that had already been sent on."
+    else:
+        if isinstance(flow, http.HTTPFlow):
+            message.drop()
+        else:
+            message.content = b""
+        flow.resume()
+        text = "Message dropped. The connection stays open."
+        if isinstance(flow, udp.UDPFlow):
+            text += " mitmproxy sends an empty packet in its place."
+    notify_updated(flow)
+    return {"status": "success", "flow_id": flow.id, "message": text}
+
+
+async def handle_intercept_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Run an interception tool. The arguments have been checked against its schema."""
     if name == "set_intercept_filter":
-        filter_str = arguments.get("filter", "")
-        result = set_intercept_filter_internal(filter_str)
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        return _set_intercept_filter(arguments["filter"].strip())
 
     elif name == "get_intercepted_flows":
-        intercepted = []
-        for flow_id in storage._flow_order:
-            flow = storage._flows.get(flow_id)
-            if flow and flow.intercepted:
-                intercepted.append(_flow_to_intercept_summary(flow))
-
-        result = {
-            "count": len(intercepted),
-            "current_filter": get_intercept_filter(),
-            "flows": intercepted,
+        paused = get_storage().paused()
+        return {
+            "count": len(paused),
+            "current_filter": ctx.options.intercept,
+            "intercept_active": ctx.options.intercept_active,
+            "flows": [
+                {**summarize(flow), "intercepted": True, "paused_at": _paused_at(flow)}
+                for flow in paused
+            ],
         }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
 
     elif name == "resume_flow":
-        flow_id = arguments.get("flow_id") or ""
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
-
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        if not flow.intercepted:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f'{{"error": "Flow is not intercepted: {flow_id}"}}',
-                )
-            ]
-
-        flow.resume()
-
-        result = {
-            "status": "success",
-            "flow_id": flow_id,
-            "message": "Flow resumed",
-        }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        return await _resume(_find_paused(arguments["flow_id"]), arguments)
 
     elif name == "resume_all":
-        resumed_count = 0
-        resumed_ids = []
-
-        for flow_id in storage._flow_order:
-            flow = storage._flows.get(flow_id)
-            if flow and flow.intercepted:
-                flow.resume()
-                resumed_count += 1
-                resumed_ids.append(flow_id)
-
-        result = {
+        paused = get_storage().paused()
+        at_request = any(_paused_at(flow) == "request" for flow in paused)
+        failed = await _let_go(paused)
+        result: dict[str, Any] = {
             "status": "success",
-            "resumed_count": resumed_count,
-            "resumed_flow_ids": resumed_ids,
-            "message": f"Resumed {resumed_count} flows",
+            "resumed_count": len(paused),
+            "resumed_flow_ids": [flow.id for flow in paused],
+            "message": f"Resumed {len(paused)} flows",
         }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+        if at_request and ctx.options.intercept_active:
+            result["note"] = (
+                "The filter is still active. It pauses these again at their responses "
+                "if they match, and new flows."
+            )
+        if failed:
+            result["message"] += f", but {len(failed)} of them got no further"
+            result["failed"] = failed
+        return result
 
     elif name == "drop_flow":
-        flow_id = arguments.get("flow_id") or ""
-        if not flow_id:
-            return [
-                types.TextContent(type="text", text='{"error": "flow_id is required"}')
-            ]
+        return _drop(_find_paused(arguments["flow_id"]))
 
-        flow = storage.get(flow_id)
-        if not flow:
-            return [
-                types.TextContent(
-                    type="text", text=f'{{"error": "Flow not found: {flow_id}"}}'
-                )
-            ]
-
-        if not flow.intercepted:
-            return [
-                types.TextContent(
-                    type="text",
-                    text=f'{{"error": "Flow is not intercepted: {flow_id}"}}',
-                )
-            ]
-
-        flow.kill()
-
-        result = {
-            "status": "success",
-            "flow_id": flow_id,
-            "message": "Flow dropped/killed",
-        }
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-
-    else:
-        return [
-            types.TextContent(type="text", text=f'{{"error": "Unknown tool: {name}"}}')
-        ]
+    raise ToolError(f"Unknown tool: {name}")
