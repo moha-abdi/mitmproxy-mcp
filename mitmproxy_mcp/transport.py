@@ -323,6 +323,56 @@ class _StdinLines:
         return line
 
 
+class _StdoutWriter:
+    """Unbuffered writer on a private copy of fd 1, with fd 1 pointed at stderr.
+
+    The SDK's own stdout wrapper uses a BufferedWriter whose finalizer tries to
+    flush leftover bytes after a BrokenPipeError, printing an ignored exception
+    to stderr on Python 3.13+.
+    """
+
+    def __init__(self) -> None:
+        self._fd = os.dup(1)
+        try:
+            try:
+                os.dup2(2, 1)
+            except OSError:
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(devnull, 1)
+                finally:
+                    os.close(devnull)
+        except Exception:
+            os.close(self._fd)
+            raise
+
+    async def write(self, data: str) -> int:
+        encoded = data.encode("utf-8")
+
+        def write_all() -> None:
+            view = memoryview(encoded)
+            while view:
+                written = os.write(self._fd, view)
+                if written <= 0:
+                    raise OSError("short write to stdout")
+                view = view[written:]
+
+        await anyio.to_thread.run_sync(write_all)
+        return len(data)
+
+    async def flush(self) -> None:
+        pass
+
+    def close(self, *, restore: bool) -> None:
+        try:
+            if restore:
+                with contextlib.suppress(OSError):
+                    os.dup2(self._fd, 1)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(self._fd)
+
+
 async def serve_stdio(server: Server[Any]) -> bool:
     """Serve one MCP client on stdin and stdout, until stdin closes.
 
@@ -338,9 +388,13 @@ async def serve_stdio(server: Server[Any]) -> bool:
     """
     had_client = False
     stdin = cast("anyio.AsyncFile[str]", _StdinLines())
+    stdout = _StdoutWriter()
     try:
         async with (
-            stdio_server(stdin=stdin) as (client_reads, client_writes),
+            stdio_server(stdin=stdin, stdout=cast("anyio.AsyncFile[str]", stdout)) as (
+                client_reads,
+                client_writes,
+            ),
             anyio.create_task_group() as tasks,
         ):
             logger.info("MCP server running on stdio")
@@ -375,9 +429,7 @@ async def serve_stdio(server: Server[Any]) -> bool:
             raise
         # The client quit before it got its answer. The pipe is broken then.
     finally:
-        if had_client:
-            # stdio_server points stdout at stderr while it runs. Keep it that way,
-            # or the client gets what mitmproxy still prints as broken messages.
-            with contextlib.suppress(OSError):
-                os.dup2(2, 1)
+        # Keep stdout pointed at stderr after a client was seen, or the client
+        # gets what mitmproxy still prints as broken messages.
+        stdout.close(restore=not had_client)
     return had_client

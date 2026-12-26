@@ -179,6 +179,7 @@ async def initialize(process: subprocess.Popen[bytes]) -> None:
     assert result["serverInfo"]["name"] == "mitmproxy-mcp"
     assert process.stdin
     process.stdin.write(b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n')
+    process.stdin.flush()
 
 
 async def test_stdio_ends_with_its_client(mitmdump: Mitmdump) -> None:
